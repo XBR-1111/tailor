@@ -10,13 +10,16 @@ label"): format compliance, metadata-vs-data consistency, integrity.
 
 import json
 import math
+import os
 import re
 from collections.abc import Callable, Iterable
+from errno import ELOOP, ENOENT, ENOTDIR
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import numpy as np
+import pandas as pd
 
 from tailor.loader import SUPPORTED_VERSIONS, _episode_parquet_path, _v3_episode_shard
 from tailor.model import CheckResult, DatasetSnapshot, Status
@@ -39,6 +42,9 @@ BLACK_DARK_FRAC = 0.98
 # the deep content scan samples Laplacian sharpness every Nth frame (a full
 # per-frame Laplacian triples decode cost for no extra signal)
 BLUR_EVERY = 5
+
+# LeRobot adds these columns automatically. Their integrity has dedicated checks.
+FRAME_METADATA_COLUMNS = {"timestamp", "frame_index", "episode_index", "index", "task_index"}
 
 
 def _ok(name: str, message: str = "", **details: Any) -> CheckResult:
@@ -255,11 +261,13 @@ def check_task_indices(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckR
     return _ok("task_indices", _plural(total_tasks, "task"))
 
 
-def _feature_dim(info: dict, name: str) -> int | None:
-    feat = info.get("features", {}).get(name, {})
-    shape = feat.get("shape")
+def _feature_dim(feature: Any) -> int | None:
+    shape = feature.get("shape") if isinstance(feature, dict) else None
     if isinstance(shape, list) and shape:
-        return int(shape[-1])
+        try:
+            return int(shape[-1])
+        except (TypeError, ValueError, OverflowError):
+            pass
     return None
 
 
@@ -274,9 +282,26 @@ def _longest_true_run(mask: np.ndarray) -> int:
 
 
 def check_state_action_dims(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
     if snap.info is None or not snap.frames:
         return _skip("state_action_dims", "no readable frames to compare against info.json")
+    features = snap.info.get("features")
+    if not isinstance(features, dict):
+        return _skip("state_action_dims", "no feature declarations in info.json")
+    dims = {
+        col: _feature_dim(features[col])
+        for col in ("observation.state", "action")
+        if col in features
+    }
+    # Preserve support for "state" declarations attached to an existing observation.state column.
+    if (
+        "observation.state" not in dims
+        and "state" in features
+        and any("observation.state" in df.columns for df in snap.frames.values())
+    ):
+        dims["observation.state"] = _feature_dim(features["state"])
+    if not dims:
+        return _skip("state_action_dims", "neither observation.state nor action is declared")
+
     problems = []
     for idx in sorted(snap.frames):
         df = snap.frames[idx]
@@ -285,8 +310,7 @@ def check_state_action_dims(snap: DatasetSnapshot, cfg: dict | None = None) -> C
             # and an empty episode is itself a defect worth naming
             problems.append((idx, "-", "empty episode file (0 rows)"))
             continue
-        for col, key in (("observation.state", "state"), ("action", "action")):
-            declared = _feature_dim(snap.info, key)
+        for col, declared in dims.items():
             if col not in df.columns:
                 problems.append((idx, col, "column missing"))
                 continue
@@ -306,43 +330,89 @@ def check_state_action_dims(snap: DatasetSnapshot, cfg: dict | None = None) -> C
     return _ok("state_action_dims")
 
 
-def _numeric_feature_columns(df: Any) -> list[str]:
-    """observation.*/action columns with a numeric dtype — a NaN is an error
-    in any of them, not just state/action (joint positions, extra scalar
-    sensors). String columns (language instructions) and non-feature columns
-    (frame_index, timestamp) are excluded.
-    """
+def _declared_numeric_features(features: dict) -> set[str]:
+    numeric = set()
+    for col, feature in features.items():
+        dtype = feature.get("dtype") if isinstance(feature, dict) else None
+        if not isinstance(dtype, str) or col in FRAME_METADATA_COLUMNS:
+            continue
+        try:
+            if np.dtype(dtype).kind in "iuf":
+                numeric.add(col)
+        except (TypeError, ValueError):
+            # LeRobot dtypes such as video and image are not NumPy types.
+            continue
+    return numeric
+
+
+def _numeric_feature_columns(df: Any, features: dict, declared_numeric: set[str]) -> list[str]:
     out = []
     for col in df.columns:
+        if col in declared_numeric:
+            out.append(col)
+            continue
+        if col in features:
+            continue
+        # Keep scanning undeclared conventional sensor/action columns in older data.
         if not (col.startswith("observation.") or col.startswith("action")):
             continue
         dt = df[col].dtype
-        if np.issubdtype(dt, np.floating) or np.issubdtype(dt, np.integer):
+        if dt.kind in "iuf":
             out.append(col)  # plain scalar column
         elif dt.kind == "O" and len(df) and isinstance(df[col].iloc[0], np.ndarray):
             out.append(col)  # fixed_size_list columns (state/action) arrive as object
     return out
 
 
+def _nonfinite_count(value: Any) -> int:
+    if value is None or value is pd.NA:
+        return 1
+    arr = np.asarray(value)
+    if arr.dtype.kind == "O" and arr.ndim:
+        # PyArrow returns nested list columns as object arrays of arrays.
+        return sum(_nonfinite_count(item) for item in arr.flat)
+    if arr.dtype.kind not in "iuf":
+        arr = arr.astype(float, copy=False)
+    return int((~np.isfinite(arr)).sum())
+
+
 def check_nan_inf(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
     if not snap.frames:
         return _skip("nan_inf", "no readable frames")
+    features = (snap.info or {}).get("features", {})
+    if not isinstance(features, dict):
+        features = {}
+    declared_numeric = _declared_numeric_features(features)
     bad = []
-    for idx in sorted(snap.frames):
-        for col in _numeric_feature_columns(snap.frames[idx]):
-            arr = snap.col_array(idx, col)
-            if arr is None:
+    unreadable = []
+    for idx, df in sorted(snap.frames.items()):
+        for col in _numeric_feature_columns(df, features, declared_numeric):
+            values = df[col].to_numpy()
+            if col in ("observation.state", "action"):
+                try:
+                    # Other checks reuse these two arrays. Custom features can be read in place.
+                    cached = snap.col_array(idx, col)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+                else:
+                    if cached is not None:
+                        values = cached
+            try:
+                n_bad = _nonfinite_count(values)
+            except (TypeError, ValueError, OverflowError):
+                unreadable.append((idx, col))
                 continue
-            n_bad = int((~np.isfinite(arr)).sum())
             if n_bad:
                 bad.append((idx, col, n_bad))
-    if bad:
+    if bad or unreadable:
         return _fail(
             "nan_inf",
-            "non-finite values found in numeric feature columns",
+            "invalid values found in numeric feature columns"
+            if unreadable
+            else "non-finite values found in numeric feature columns",
             bad=bad[:10],
-            episodes=sorted({idx for idx, _, _ in bad}),
+            **({"unreadable": unreadable[:10]} if unreadable else {}),
+            episodes=sorted({idx for idx, _, _ in bad} | {idx for idx, _ in unreadable}),
         )
     return _ok("nan_inf")
 
@@ -618,7 +688,55 @@ def _duration_gap_ratio(frames: int, fps: float | None, duration_s: float | None
     return abs(frames / fps - duration_s) / duration_s
 
 
-def check_video_files(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
+class _VideoDirectoryScan:
+    """Reuse a directory listing within a check, including for orphan detection."""
+
+    def __init__(self) -> None:
+        self._entries: dict[Path, dict[str, os.DirEntry[str]]] = {}
+
+    def entries(self, directory: Path) -> dict[str, os.DirEntry[str]]:
+        if directory not in self._entries:
+            try:
+                with os.scandir(directory) as entries:
+                    self._entries[directory] = {entry.name: entry for entry in entries}
+            except OSError as exc:
+                if exc.errno not in (ENOENT, ENOTDIR, ELOOP):
+                    raise
+                self._entries[directory] = {}
+        return self._entries[directory]
+
+    def is_file(self, path: Path) -> bool:
+        entry = self.entries(path.parent).get(path.name)
+        if entry is None:
+            return False
+        # Use the listed type when available. DirEntry follows symlinks like
+        # Path.is_file(), and only stats when the listed type is insufficient.
+        try:
+            return entry.is_file()
+        except OSError as exc:
+            if exc.errno == ELOOP:
+                return False
+            raise
+
+
+def _video_storage_failure(name: str, error: OSError) -> CheckResult:
+    return _fail(name, f"unable to verify video storage: {error}")
+
+
+def _v2_video_path(root: Path, key: str, idx: int) -> Path:
+    return root / "videos" / f"chunk-{idx // 1000:03d}" / key / f"episode_{idx:06d}.mp4"
+
+
+def _v3_video_path(root: Path, key: str, chunk: int, file: int) -> Path:
+    return root / "videos" / key / f"chunk-{chunk:03d}" / f"file-{file:03d}.mp4"
+
+
+def check_video_files(
+    snap: DatasetSnapshot,
+    cfg: dict | None = None,
+    *,
+    on_progress: Callable[[str], None] | None = None,
+) -> CheckResult:
     if snap.metadata_only:
         return _skip("video_files", "metadata-only run (use --full)")
     if snap.info is None or snap.episodes is None:
@@ -626,11 +744,23 @@ def check_video_files(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRe
     keys = _video_keys(snap.info)
     if not keys:
         return _ok("video_files", "no video streams declared")
+    try:
+        return _check_video_files(snap, keys, on_progress)
+    except OSError as exc:
+        return _video_storage_failure("video_files", exc)
+
+
+def _check_video_files(
+    snap: DatasetSnapshot, keys: list[str], on_progress: Callable[[str], None] | None
+) -> CheckResult:
     if not (snap.root / "videos").is_dir():
         return _fail("video_files", "videos/ missing for declared video streams")
     version = (snap.info or {}).get("codebase_version")
-    missing = set()
-    for ep in snap.episodes:
+    episodes = snap.episodes or ()
+    missing: set[str] = set()
+    expected: dict[Path, str] = {}
+    scanned = _VideoDirectoryScan()
+    for ep in episodes:
         for key in keys:
             if version == "v3.0":
                 c = ep.get(f"videos/{key}/chunk_index")
@@ -638,20 +768,17 @@ def check_video_files(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRe
                 if not isinstance(c, int) or not isinstance(f, int):
                     missing.add(f"{key}: unresolved shard pointer")
                     continue
-                path = snap.root / "videos" / key / f"chunk-{c:03d}" / f"file-{f:03d}.mp4"
+                path = _v3_video_path(snap.root, key, c, f)
             else:
                 # v2.x official template: videos/chunk-XXX/{video_key}/episode_XXXXXX.mp4
                 # (the chunk wraps the key — verified against lerobot/pusht@v2.1)
-                idx = ep.get("episode_index", -1)
-                path = (
-                    snap.root
-                    / "videos"
-                    / f"chunk-{idx // 1000:03d}"
-                    / key
-                    / f"episode_{idx:06d}.mp4"
-                )
-            if not path.is_file():
-                missing.add(f"{key}: {path.relative_to(snap.root)}")
+                path = _v2_video_path(snap.root, key, ep.get("episode_index", -1))
+            expected[path] = key
+    for checked, (path, key) in enumerate(expected.items(), 1):
+        if not scanned.is_file(path):
+            missing.add(f"{key}: {path.relative_to(snap.root)}")
+        if on_progress is not None and checked % 10_000 == 0:
+            on_progress(f"video_files: checked {checked:,}/{len(expected):,} video paths")
     if missing:
         return _fail(
             "video_files", f"{len(missing)} video file(s) missing", missing=sorted(missing)[:10]
@@ -665,7 +792,7 @@ def check_video_files(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRe
         referenced: dict[str, set[tuple[int, int]]] = {key: set() for key in keys}
         spans: dict[tuple[str, int, int], list[tuple[float, float]]] = {}
         problems: list[str] = []
-        for ep in snap.episodes:
+        for ep in episodes:
             for key in keys:
                 c = ep.get(f"videos/{key}/chunk_index")
                 f = ep.get(f"videos/{key}/file_index")
@@ -682,17 +809,21 @@ def check_video_files(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRe
                     spans.setdefault((key, c, f), []).append(span)
         for key in keys:
             vdir = snap.root / "videos" / key
-            if not vdir.is_dir():
-                continue
-            for shard in sorted(vdir.glob("chunk-*/file-*.mp4")):
-                try:
-                    c = int(shard.parent.name.removeprefix("chunk-"))
-                    f = int(shard.stem.removeprefix("file-"))
-                except ValueError:
-                    problems.append(f"{key}: {shard.relative_to(snap.root)} (unparsable name)")
+            for chunk in sorted(scanned.entries(vdir)):
+                if not chunk.startswith("chunk-"):
                     continue
-                if (c, f) not in referenced[key]:
-                    problems.append(f"{key}: orphan shard {shard.relative_to(snap.root)}")
+                for name in sorted(scanned.entries(vdir / chunk)):
+                    if not (name.startswith("file-") and name.endswith(".mp4")):
+                        continue
+                    shard = (vdir / chunk / name).relative_to(snap.root)
+                    try:
+                        c = int(chunk.removeprefix("chunk-"))
+                        f = int(name.removeprefix("file-").removesuffix(".mp4"))
+                    except ValueError:
+                        problems.append(f"{key}: {shard} (unparsable name)")
+                        continue
+                    if (c, f) not in referenced[key]:
+                        problems.append(f"{key}: orphan shard {shard}")
         overlaps: list[str] = []
         gaps: list[str] = []
         for (key, c, f), iv in spans.items():
@@ -736,6 +867,7 @@ def _video_probe_jobs(
     jobs: list[tuple[str, str, Path, int, list[dict]]] = []
     if snap.episodes is None:
         return jobs
+    scanned = _VideoDirectoryScan()
     for key in keys:
         if version == "v3.0":
             shards: dict[tuple[int, int], list[dict]] = {}
@@ -744,22 +876,16 @@ def _video_probe_jobs(
                 if isinstance(c, int) and isinstance(f, int):
                     shards.setdefault((c, f), []).append(ep)
             for (c, f), episodes in shards.items():
-                path = snap.root / "videos" / key / f"chunk-{c:03d}" / f"file-{f:03d}.mp4"
-                if not path.is_file():
+                path = _v3_video_path(snap.root, key, c, f)
+                if not scanned.is_file(path):
                     continue
                 expected = sum(ep.get("length", 0) for ep in episodes)
                 jobs.append((key, path.name, path, expected, episodes))
         else:
             for ep in snap.episodes:
                 idx = ep.get("episode_index", -1)
-                path = (
-                    snap.root
-                    / "videos"
-                    / f"chunk-{idx // 1000:03d}"
-                    / key
-                    / f"episode_{idx:06d}.mp4"
-                )
-                if not path.is_file():
+                path = _v2_video_path(snap.root, key, idx)
+                if not scanned.is_file(path):
                     continue
                 jobs.append((key, f"ep {idx}", path, ep.get("length", 0), []))
     return jobs
@@ -769,8 +895,11 @@ def check_video_streams(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
     cfg = cfg or {}
     if snap.metadata_only:
         return _skip("video_streams", "metadata-only run (use --full)")
-    if not (snap.root / "videos").is_dir():
-        return _skip("video_streams", "videos/ not on disk")
+    try:
+        if not (snap.root / "videos").is_dir():
+            return _skip("video_streams", "videos/ not on disk")
+    except OSError as exc:
+        return _video_storage_failure("video_streams", exc)
     if snap.info is None or snap.episodes is None:
         return _skip("video_streams", "info.json or episode metadata unreadable")
     keys = _video_keys(snap.info)
@@ -804,11 +933,13 @@ def check_video_streams(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
 
     # collect probe jobs first, run them in parallel (av releases the GIL),
     # then judge — video probing dominates wall time on video-heavy datasets
-    jobs = _video_probe_jobs(snap, keys)
+    try:
+        jobs = _video_probe_jobs(snap, keys)
+    except OSError as exc:
+        return _video_storage_failure("video_streams", exc)
 
     problems: list[str] = []
     out_of_range_episodes: set[int] = set()
-    import os
     from concurrent.futures import ThreadPoolExecutor
 
     workers = min(4, os.cpu_count() or 1)
@@ -931,8 +1062,11 @@ def check_video_black(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRe
     cfg = cfg or {}
     if snap.metadata_only:
         return _skip("video_black", "metadata-only run (use --full)")
-    if not (snap.root / "videos").is_dir():
-        return _skip("video_black", "videos/ not on disk")
+    try:
+        if not (snap.root / "videos").is_dir():
+            return _skip("video_black", "videos/ not on disk")
+    except OSError as exc:
+        return _video_storage_failure("video_black", exc)
     if snap.info is None or snap.episodes is None:
         return _skip("video_black", "info.json or episode metadata unreadable")
     keys = _video_keys(snap.info)
@@ -946,7 +1080,10 @@ def check_video_black(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRe
     head = int(cfg.get("head_frames", 24))
     tail = int(cfg.get("tail_frames", 24))
     dark_share = float(cfg.get("dark_share", 0.9))
-    jobs = _video_probe_jobs(snap, keys)
+    try:
+        jobs = _video_probe_jobs(snap, keys)
+    except OSError as exc:
+        return _video_storage_failure("video_black", exc)
     problems: list[str] = []
     for key, label, path, _expected, _episodes in jobs:
         result = _safe_probe(lambda p: _decode_edge_frames(p, head, tail, None), path)
@@ -1147,6 +1284,7 @@ def _video_segments(
     out: list[tuple[str, str, Path, float | None, float | None]] = []
     if snap.episodes is None:
         return out
+    scanned = _VideoDirectoryScan()
     for key in keys:
         if version == "v3.0":
             for ep in snap.episodes:
@@ -1156,8 +1294,8 @@ def _video_segments(
                 f = ep.get(f"videos/{key}/file_index")
                 if not isinstance(c, int) or not isinstance(f, int):
                     continue
-                path = snap.root / "videos" / key / f"chunk-{c:03d}" / f"file-{f:03d}.mp4"
-                if path.is_file():
+                path = _v3_video_path(snap.root, key, c, f)
+                if scanned.is_file(path):
                     start, end = _video_span(ep, key) or (None, None)
                     out.append((key, f"{path.name} ep {ep.get('episode_index')}", path, start, end))
         else:
@@ -1165,14 +1303,8 @@ def _video_segments(
                 if ep_indices is not None and ep.get("episode_index") not in ep_indices:
                     continue
                 idx = ep.get("episode_index", -1)
-                path = (
-                    snap.root
-                    / "videos"
-                    / f"chunk-{idx // 1000:03d}"
-                    / key
-                    / f"episode_{idx:06d}.mp4"
-                )
-                if path.is_file():
+                path = _v2_video_path(snap.root, key, idx)
+                if scanned.is_file(path):
                     out.append((key, f"ep {idx}", path, None, None))
     return out
 
@@ -1187,8 +1319,11 @@ def check_video_content(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
         return _skip("video_content", "metadata-only run (use --full)")
     if not cfg:
         return _skip("video_content", "full-decode check; enable via a profile entry")
-    if not (snap.root / "videos").is_dir():
-        return _skip("video_content", "videos/ not on disk")
+    try:
+        if not (snap.root / "videos").is_dir():
+            return _skip("video_content", "videos/ not on disk")
+    except OSError as exc:
+        return _video_storage_failure("video_content", exc)
     if snap.info is None:
         return _skip("video_content", "info.json unreadable")
     keys = _video_keys(snap.info)
@@ -1202,7 +1337,10 @@ def check_video_content(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
     # decode-heavy work follows the --max-episodes sample; the absolute
     # blur floor makes per-camera baselines unnecessary (see _content_problems)
     ep_indices = set(snap.frames) if snap.frames else None
-    segs = _video_segments(snap, keys, ep_indices)
+    try:
+        segs = _video_segments(snap, keys, ep_indices)
+    except OSError as exc:
+        return _video_storage_failure("video_content", exc)
     if not segs:
         return _skip("video_content", "no present video segments to decode")
     decoded: dict[Path, dict | Exception | None] = {}
@@ -1676,11 +1814,17 @@ EXPECTATIONS: dict[str, Expectation] = {
 }
 
 
-def run_all(snap: DatasetSnapshot, profile: dict | None = None) -> list[CheckResult]:
+def run_all(
+    snap: DatasetSnapshot,
+    profile: dict | None = None,
+    *,
+    on_progress: Callable[[str], None] | None = None,
+) -> list[CheckResult]:
     """Run every expectation; profile remaps severities per check.
 
     A check disabled via `enabled: false` is not executed at all — it reports
     SKIP naming the profile, and contributes no episodes to --from-check.
+    on_progress receives stage starts and updates from long-running checks.
     """
     from tailor.profile import remap
 
@@ -1691,6 +1835,11 @@ def run_all(snap: DatasetSnapshot, profile: dict | None = None) -> list[CheckRes
         if cfg.get("enabled") is False:
             results.append(_skip(name, "disabled by profile"))
             continue
-        r = fn(snap, cfg)
+        if on_progress is not None:
+            on_progress(f"Checking {name}")
+        if fn is check_video_files:
+            r = check_video_files(snap, cfg, on_progress=on_progress)
+        else:
+            r = fn(snap, cfg)
         results.append(CheckResult(r.name, remap(r.status, cfg), r.message, r.details))
     return results

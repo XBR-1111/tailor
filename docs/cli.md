@@ -24,7 +24,7 @@ Every command exits **0** on success, **2** when the input is unreadable.
 ```bash
 tailor check PATH [--profile FILE] [--json] [--markdown FILE]
                   [--fail-on-warn] [--fail-on-skip] [--max-episodes N [--sample first|last]]
-                  [--full]
+                  [--full] [--io-timeout SECONDS]
 ```
 
 | flag | effect |
@@ -34,12 +34,17 @@ tailor check PATH [--profile FILE] [--json] [--markdown FILE]
 | `--markdown FILE` | write a PR/dataset-card friendly report |
 | `--fail-on-warn` | treat WARN as failure for the exit code (strict CI gate) |
 | `--fail-on-skip` | exit **3** when any check was SKIPped — a remote meta-only run leaves file-dependent checks unjudged, and a green exit there is not a full pass |
-| `--max-episodes N` | inspect only N episodes of a large dataset |
-| `--sample first\|last` | which N: default `last` (since 0.11.0); tail-end episodes are a common corruption site, so the default looks there |
+| `--max-episodes N` | load frame data for N episodes. Dataset-wide checks such as `video_files`, `video_streams` and `video_black` still run |
+| `--sample first\|last` | choose which N episodes supply frames. The default `last` covers the tail, where corruption can occur |
 | `--full` | remote only: download everything, run all checks |
+| `--io-timeout SECONDS` | set a total deadline for the check, including input loading |
 
-Exit codes: **0** accepted · **1** rejected (any FAIL, or any WARN with
-`--fail-on-warn`/`--fail-on-skip`) · **2** unreadable input · **3** SKIPped checks with `--fail-on-skip`.
+The exit codes are **0** for accepted, **1** for rejected (including WARN with
+`--fail-on-warn`), **2** for unreadable input, **3** for SKIP with
+`--fail-on-skip`, and **124** when the deadline expires.
+On timeout, `--json` reports a single `check_timeout` failure and the
+acceptance verdict is incomplete. The supervisor returns without waiting for
+a worker that the operating system still has blocked on storage.
 
 `--json` payload:
 
@@ -62,6 +67,9 @@ not the payload.
 
 Remote metadata-only runs skip file checks. Local inputs and remote runs with
 `--full` fail when required data or video files are missing.
+
+Input loading and check progress go to stderr as each stage starts. With
+`--json`, the completed suite writes its report to stdout.
 
 ## filter
 

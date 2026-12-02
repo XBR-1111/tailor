@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 import tailor
@@ -94,7 +95,28 @@ def test_json_stdout_stays_pure_with_markdown(tmp_path: Path) -> None:
     assert r.exit_code == 0, (r.exit_code, r.output)
     data = _json.loads(r.stdout)  # plain loads, no raw_decode crutch
     assert data["verdict"] in ("accepted", "rejected")
+    assert "Loading dataset metadata and frames" in r.stderr
+    assert "Checking video_files" in r.stderr
     assert (tmp_path / "r.md").is_file()
+
+
+def test_cli_reports_check_start_before_the_check_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tailor.expectations import EXPECTATIONS
+    from tailor.model import CheckResult, DatasetSnapshot
+    from test_expectations import make_fixture
+
+    def abort(_snap: DatasetSnapshot, _cfg: dict) -> CheckResult:
+        raise RuntimeError("check did not finish")
+
+    ds = make_fixture(tmp_path)
+    monkeypatch.setitem(EXPECTATIONS, "video_files", abort)
+    result = runner.invoke(app, ["check", str(ds), "--json"])
+
+    assert isinstance(result.exception, RuntimeError)
+    assert result.stdout == ""
+    assert result.stderr.splitlines()[-1] == "Checking video_files"
 
 
 def test_clean_returns_failure_if_recheck_rejects_dataset(tmp_path: Path) -> None:

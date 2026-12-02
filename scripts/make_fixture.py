@@ -29,6 +29,8 @@ def set_scale(episodes: int, frames: int) -> None:
 
 CORRUPTIONS = (
     "nan",  # NaN in observation.state of episode 1
+    "extra-feature-nan-inf",  # non-finite values in two custom features of episode 1
+    "state-dims",  # observation.state is declared one dimension wider than the data
     "missing-file",  # delete episode 1's parquet (v2) / the data shard (v3)
     "unreadable-parquet",  # leave a present but truncated parquet file
     "frame-mismatch",  # info total_frames off by 7
@@ -80,7 +82,7 @@ def _trajectory(rng: np.random.Generator, ep: int, corrupt: str | None) -> pd.Da
         action[5:17] = action[5]
     if corrupt == "dup-timestamp" and ep == 0:
         t = np.zeros(length)
-    return pd.DataFrame(
+    frames = pd.DataFrame(
         {
             "timestamp": t,
             "episode_index": ep,
@@ -90,6 +92,15 @@ def _trajectory(rng: np.random.Generator, ep: int, corrupt: str | None) -> pd.Da
             "action": list(action),
         }
     )
+    if corrupt == "extra-feature-nan-inf":
+        grip_force = np.ones(length)
+        pose = np.ones((length, 2, 2))
+        if ep == 1:
+            grip_force[0] = np.nan
+            pose[-1, 1, 1] = np.inf
+        frames["eef.grip_force"] = grip_force
+        frames["eef.pose"] = [row.tolist() for row in pose]
+    return frames
 
 
 def make_v2(out: Path, corrupt: str | None) -> Path:
@@ -407,7 +418,18 @@ def _write_info(meta: Path, fmt: str, corrupt: str | None, total_frames: int) ->
                     "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"
                 ),
                 "features": {
-                    "observation.state": {"dtype": "float32", "shape": [STATE_DIM]},
+                    "observation.state": {
+                        "dtype": "float32",
+                        "shape": [STATE_DIM + (corrupt == "state-dims")],
+                    },
+                    **(
+                        {
+                            "eef.grip_force": {"dtype": "float32", "shape": [1]},
+                            "eef.pose": {"dtype": "float32", "shape": [2, 2]},
+                        }
+                        if corrupt == "extra-feature-nan-inf"
+                        else {}
+                    ),
                     "observation.images.top": {
                         "dtype": "video",
                         "shape": [VIDEO_SIZE, VIDEO_SIZE, 3],

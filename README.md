@@ -60,12 +60,12 @@ Downloads cache under `~/.cache/tailor-hf/`.
 
 Exit codes make it a CI gate: **0** accepted · **1** rejected · **2** unreadable
 (`--fail-on-warn` makes WARN exit 1 too). `--json` emits machine-readable output,
-`--markdown report.md` writes a PR/dataset-card friendly report, `--max-episodes N`
-samples N episodes of huge datasets — a convenience sample, defaulting to the
-tail (`--sample last`): tail-end episodes are a common corruption site that a
-first-N sample never sees. `--fail-on-skip` exits 3 when any check was SKIPped
-(remote meta-only runs leave file-dependent checks unjudged — green is not a
-full pass there).
+`--markdown report.md` writes a PR/dataset-card friendly report, and progress
+appears on stderr. `--max-episodes N` samples up to N episodes' Parquet frame
+data, starting from the end by default (`--sample last`). Dataset-wide
+metadata and video checks still run. `--fail-on-skip` exits 3 when any check
+was skipped. `--io-timeout SECONDS` sets a deadline for the entire check,
+including input loading, and exits 124 if the deadline expires.
 
 ## Filter — the Cut stage
 
@@ -227,8 +227,8 @@ expected under `--max-episodes`), plus the SKIP-is-not-a-pass trap.
 | total_frames | declared total ≠ sum of episode lengths |
 | episode_lengths | zero/negative lengths; very short episodes that break chunked sampling |
 | task_indices | task references out of range; declared task count mismatch |
-| state_action_dims | state/action dims ≠ info.json features |
-| nan_inf | non-finite values in state/action |
+| state_action_dims | missing columns or shape mismatches for declared state and action features |
+| nan_inf | non-finite values in numeric feature columns |
 | timestamps | non-monotonic timestamps; frame spacing deviating >10% from 1/fps |
 | stats_recompute | declared stats.json mean/std drifting from recomputed values |
 | action_quality | frozen (stuck) action runs; one action dim pegged at its declared range edge; sudden jumps beyond k·sigma |

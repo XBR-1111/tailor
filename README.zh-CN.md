@@ -59,8 +59,10 @@ ACCEPTED  ·  11 passed, 0 warn, 0 failed  ·  11 skipped (meta-only run)
 
 退出码让它可以直接当 CI 门禁用：**0** 收货 · **1** 拒收 · **2** 不可读（`--fail-on-warn`
 让 WARN 也以 1 退出）。`--json` 输出机器可读结果；`--markdown report.md` 写出可贴
-PR / dataset card 的报告；`--max-episodes N` 对大数据集只抽查 N 个 episode——便利抽样有偏，配上
-`--sample last` 一起用：尾部 episode 是坏数据的常见位置，取前 N 永远看不到。
+PR / dataset card 的报告。检查进度写到 stderr。`--max-episodes N` 最多加载 N 个
+episode 的 Parquet 帧数据，默认从尾部取样（`--sample last`）。全量元数据和视频检查仍会运行。
+使用 `--fail-on-skip` 时，有跳过的检查会以 3 退出。
+`--io-timeout SECONDS` 设置整次检查的时限，包含输入加载，超时以 124 退出。
 
 ## Filter——Cut（裁剪）工序
 
@@ -194,8 +196,8 @@ tailor check /data/dataset --profile my_requirements.yaml
 | total_frames | 声明的总帧数 ≠ 各 episode 长度之和 |
 | episode_lengths | 长度为零/负数；过短的 episode（会破坏 chunk 采样） |
 | task_indices | task 引用越界；声明的任务数与实际不符 |
-| state_action_dims | state/action 维度与 info.json 声明不符 |
-| nan_inf | state/action 里出现 NaN/Inf |
+| state_action_dims | 已声明的 state 或 action 缺列，或维度与声明不符 |
+| nan_inf | 数值特征列出现 NaN 或无穷大 |
 | timestamps | 时戳非单调；帧间隔偏离 1/fps 超过 10% |
 | stats_recompute | 声明的 stats.json mean/std 与重算值漂移超标 |
 | action_quality | frozen（连续相同 action）；某一 action 维持续钉在声明范围边界；超过 k·σ 的突变跳变 |

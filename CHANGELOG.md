@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `tailor check` reports progress on stderr. `--io-timeout SECONDS` sets a
+  deadline for the whole check, including input loading, and exits 124 on timeout.
+
+### Fixed
+- Video file checks enumerate directories in batches and reuse lookups for
+  shared shards, reducing file metadata queries on network storage.
+- `nan_inf` detects non-finite values in declared custom numeric columns.
+- `state_action_dims` checks the declared state dimension and allows datasets
+  that omit the action feature.
+- `--max-episodes` help clarifies that the limit applies to Parquet frame data.
+
 ## [0.14.1] — 2026-11-19
 
 ### Fixed

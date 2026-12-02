@@ -66,9 +66,10 @@ have a reference. Remote metadata-only runs skip these checks. Reproduce with
 or `--corrupt reordered-episodes`.
 
 **`state_action_dims`** — vector dims of `observation.state` / `action`
-match the declared feature shapes.
+match the declared feature shapes. Each declared column is checked independently.
 
-**`nan_inf`** — no NaN or infinity in state/action. Reproduce: `--corrupt nan`
+**`nan_inf`** — no NaN or infinity in numeric feature columns, including custom
+columns declared in `info.json`. Reproduce: `--corrupt nan`
 (NaN at frame 5, dim 2 of episode 1).
 
 **`timestamps`** — monotonically increasing; frame spacing within

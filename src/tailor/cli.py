@@ -12,7 +12,7 @@ from tailor import __version__
 from tailor.expectations import run_all
 from tailor.ledger import dataset_fingerprint
 from tailor.loader import load_snapshot
-from tailor.model import Status
+from tailor.model import CheckResult, Status
 from tailor.report import render_json, render_terminal
 
 app = typer.Typer(
@@ -64,25 +64,67 @@ def check(
         ),
     ),
     max_episodes: int | None = typer.Option(
-        None, "--max-episodes", help="Only inspect N episodes (big datasets)."
+        None,
+        "--max-episodes",
+        help="Load frame data for N episodes. Dataset-wide metadata and video checks still run.",
     ),
     sample: str = typer.Option(
         "last",
         "--sample",
         help=(
-            "With --max-episodes: keep 'first' or 'last' (default) N episodes. "
+            "With --max-episodes: load frames from the 'first' or 'last' (default) N episodes. "
             "Tail-end episodes are a common corruption site, so 'last' is the default."
         ),
+    ),
+    io_timeout: int | None = typer.Option(
+        None,
+        "--io-timeout",
+        min=1,
+        metavar="SECONDS",
+        help="Set a total deadline for the check, including input loading (exit 124).",
     ),
 ) -> None:
     """Run acceptance checks on a dataset.
 
     Exit codes: 0 accepted (no FAIL) · 1 rejected (>=1 FAIL) · 2 unreadable dataset
-    · 3 --fail-on-skip with SKIPped checks (verdict incomplete).
+    · 3 --fail-on-skip with SKIPped checks (verdict incomplete) · 124 timed out.
     """
+    if io_timeout is not None:
+        from tailor.watchdog import supervise_check
+
+        args = ["check", f"--sample={sample}"]
+        for flag, value in (
+            ("--profile", profile),
+            ("--markdown", markdown),
+            ("--max-episodes", max_episodes),
+        ):
+            if value is not None:
+                args.append(f"{flag}={value}")
+        for flag, enabled in (
+            ("--full", full),
+            ("--json", json_output),
+            ("--fail-on-warn", fail_on_warn),
+            ("--fail-on-skip", fail_on_skip),
+        ):
+            if enabled:
+                args.append(flag)
+        args.extend(("--", str(path)))
+        exit_code = supervise_check(args, io_timeout)
+        if exit_code is None:
+            message = f"check timed out after {io_timeout}s; acceptance could not be determined"
+            typer.echo(f"tailor: {message}", err=True)
+            if json_output:
+                result = CheckResult(
+                    "check_timeout", Status.FAIL, message, {"timeout_seconds": io_timeout}
+                )
+                typer.echo(render_json([result], str(path)))
+            exit_code = 124
+        raise typer.Exit(code=exit_code)
+
     from tailor.profile import ProfileError, load_profile
     from tailor.source import resolve_input
 
+    typer.echo("Resolving dataset input", err=True)
     # A successful input resolution without a local path is a Hub snapshot.
     try:
         metadata_only = not full and not path.exists()
@@ -105,6 +147,7 @@ def check(
     if sample not in ("first", "last"):
         console.print(f"[red]--sample must be 'first' or 'last', got {sample!r}[/red]")
         raise typer.Exit(code=2)
+    typer.echo("Loading dataset metadata and frames", err=True)
     snap = load_snapshot(
         root, max_episodes=max_episodes, sample=sample, metadata_only=metadata_only
     )
@@ -113,7 +156,7 @@ def check(
             "[red]dataset unreadable:[/red] missing meta/info.json or meta/episodes.jsonl"
         )
         raise typer.Exit(code=2)
-    results = run_all(snap, profile=prof)
+    results = run_all(snap, profile=prof, on_progress=lambda message: typer.echo(message, err=True))
     if json_output:
         typer.echo(render_json(results, str(path)))
     else:

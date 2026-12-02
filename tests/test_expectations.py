@@ -171,6 +171,7 @@ def test_clean_fixture_is_accepted_both_formats(tmp_path: Path, fmt: str) -> Non
     "corrupt,expect_name",
     [
         ("nan", "nan_inf"),
+        ("state-dims", "state_action_dims"),
         ("missing-file", "episode_files"),
         ("frame-mismatch", "total_frames"),
         ("bad-version", "codebase_version"),
@@ -435,6 +436,45 @@ def test_nan_inf_covers_extra_numeric_columns(tmp_path: Path) -> None:
     r = check_nan_inf(snap)
     assert r.status == Status.FAIL, r.message
     assert any("elbow_pos" in str(b) for b in r.details.get("bad", []))
+
+
+@pytest.mark.parametrize("fmt", ["v2.1", "v3.0"])
+def test_nan_inf_checks_declared_features_with_custom_names(tmp_path: Path, fmt: str) -> None:
+    from tailor.expectations import check_nan_inf
+
+    snap = load_snapshot(make_fixture(tmp_path, "extra-feature-nan-inf", fmt=fmt))
+    frames = snap.frames[1]
+    frames.loc[frames.index[0], "timestamp"] = float("nan")
+    result = check_nan_inf(snap)
+    assert result.status == Status.FAIL
+    assert result.details["bad"] == [(1, "eef.grip_force", 1), (1, "eef.pose", 1)]
+    assert result.details["episodes"] == [1]
+
+
+@pytest.mark.parametrize("fmt", ["v2.1", "v3.0"])
+def test_state_action_dims_only_requires_declared_columns(tmp_path: Path, fmt: str) -> None:
+    from tailor.expectations import check_state_action_dims
+
+    snap = load_snapshot(make_fixture(tmp_path, fmt=fmt))
+    assert snap.info is not None
+    for frame in snap.frames.values():
+        frame.drop(columns=["action"], inplace=True)
+    missing = check_state_action_dims(snap)
+    assert missing.status == Status.FAIL
+    assert missing.details["problems"] == [
+        (idx, "action", "column missing") for idx in sorted(snap.frames)
+    ]
+
+    features = snap.info["features"]
+    del features["action"]
+    assert check_state_action_dims(snap).status == Status.PASS
+
+    # Retain shape validation for data using the legacy state declaration.
+    features["state"] = features.pop("observation.state")
+    features["state"]["shape"] = [7]
+    assert check_state_action_dims(snap).status == Status.FAIL
+    del features["state"]
+    assert check_state_action_dims(snap).status == Status.SKIP
 
 
 def test_frozen_position_classes_and_ignore(tmp_path: Path) -> None:

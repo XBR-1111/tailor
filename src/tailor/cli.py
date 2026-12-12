@@ -68,11 +68,11 @@ def _write_html(root: Path, html: Path, build: Callable[[], str]) -> None:
         file.write(page)
 
 
-def _options(**values: object) -> list[str]:
+def _options(ctx: typer.Context, *exclude: str) -> list[str]:
     args = []
-    for key, value in values.items():
-        if value is not None and value is not False:
-            flag = "--" + key.replace("_", "-")
+    for key, value in ctx.params.items():
+        if key not in exclude and value is not None and value is not False:
+            flag = "--json" if key == "json_output" else "--" + key.replace("_", "-")
             args.append(flag if value is True else f"{flag}={value}")
     return args
 
@@ -85,11 +85,10 @@ def version() -> None:
 
 @app.command()
 def check(
+    ctx: typer.Context,
     path: Path = Argument(..., help="LeRobot dataset directory."),
     profile: Path | None = Option(None, "--profile", "-p", help="Acceptance YAML."),
-    full: bool = Option(
-        False, "--full", help="Download all Hub files, including frames and videos."
-    ),
+    full: bool = Option(False, "--full", help="Fetch all Hub files, including videos."),
     metadata_only: bool = Option(False, "--metadata-only", help="Skip frames and videos."),
     json_output: bool = Option(False, "--json", help="Output JSON."),
     html: Path | None = Option(None, "--html", help="Create an HTML review."),
@@ -98,9 +97,7 @@ def check(
     fail_on_skip: bool = Option(False, "--fail-on-skip", help="Exit 3 on skipped checks."),
     episodes: str | None = Option(None, "--episodes", help="Comma-separated IDs."),
     cache_dir: Path | None = Option(None, "--cache-dir", help="External video cache."),
-    max_episodes: int | None = Option(
-        None, "--max-episodes", min=1, help="How many episodes to sample."
-    ),
+    max_episodes: int | None = Option(None, "--max-episodes", min=1, help="Sample N episodes."),
     sample: str = Option("last", "--sample", help="Sample first or last N episodes."),
     io_timeout: int | None = Option(
         None, "--io-timeout", min=1, metavar="SECONDS", help="Total deadline (exit 124)."
@@ -114,20 +111,7 @@ def check(
     if io_timeout is not None:
         from tailor.watchdog import supervise_check
 
-        args = _options(
-            sample=sample,
-            profile=profile,
-            markdown=markdown,
-            html=html,
-            max_episodes=max_episodes,
-            episodes=episodes,
-            cache_dir=cache_dir,
-            full=full,
-            metadata_only=metadata_only,
-            json=json_output,
-            fail_on_warn=fail_on_warn,
-            fail_on_skip=fail_on_skip,
-        )
+        args = _options(ctx, "path", "io_timeout")
         exit_code = supervise_check(["check", *args, "--", str(path)], io_timeout)
         if exit_code is None:
             message = f"check timed out after {io_timeout}s; acceptance could not be determined"
@@ -258,17 +242,13 @@ def _recheck(path: Path, profile: dict | None = None) -> int:
 @app.command(name="filter")
 def filter_(
     path: Path = Argument(..., help="Path to a LeRobot-format dataset directory (v3.0)."),
-    output: Path = Option(
-        None, "--output", "-o", help="Output directory (default: <path>_filtered)."
-    ),
+    output: Path = Option(None, "--output", "-o", help="Default: <path>_filtered."),
     drop_episodes: str | None = Option(None, "--drop-episodes", help="IDs to drop, e.g. 3,17."),
     min_length: int | None = Option(None, "--min-length", help="Drop shorter episodes."),
     dedupe: bool = Option(False, "--dedupe", help="Drop later duplicates."),
     from_check: bool = Option(False, "--from-check", help="Drop failed episodes."),
     drop_warn: bool = Option(False, "--drop-warn", help="Include WARN with --from-check."),
-    profile: Path | None = Option(
-        None, "--profile", "-p", help="YAML acceptance profile for --from-check."
-    ),
+    profile: Path | None = Option(None, "--profile", "-p", help="YAML for --from-check."),
     dry_run: bool = Option(False, "--dry-run", help="Preview the plan without writing data."),
     json_output: bool = Option(False, "--json", help="Print the dry-run plan as JSON."),
 ) -> None:
@@ -379,9 +359,7 @@ def run(
 @app.command()
 def clean(
     path: Path = Argument(..., help="LeRobot dataset directory."),
-    apply: bool = Option(
-        False, "--apply", help="Write the repairs (default is a dry-run that only reports)."
-    ),
+    apply: bool = Option(False, "--apply", help="Write repairs. Default is a dry run."),
     no_stats: bool = Option(False, "--no-stats", help="Skip stats recompute."),
     no_timestamps: bool = Option(False, "--no-timestamps", help="Keep timestamps."),
 ) -> None:
@@ -495,12 +473,8 @@ def diff(
 @app.command()
 def datasheet(
     path: Path = Argument(..., help="LeRobot dataset directory."),
-    output: Path | None = Option(
-        None, "--output", "-o", help="Write the datasheet here (default: stdout)."
-    ),
-    profile: Path | None = Option(
-        None, "--profile", "-p", help="YAML acceptance profile used for the acceptance section."
-    ),
+    output: Path | None = Option(None, "--output", "-o", help="Datasheet path (default: stdout)."),
+    profile: Path | None = Option(None, "--profile", "-p", help="Acceptance YAML."),
 ) -> None:
     """Generate a delivery datasheet: overview, features, acceptance, lineage."""
     from tailor.datasheet import build_datasheet
@@ -549,6 +523,7 @@ def sync(
 
 @app.command()
 def batch(
+    ctx: typer.Context,
     paths: list[Path] = Argument(..., help="Dataset directories in reporting order."),
     jobs: int = Option(1, "--jobs", min=1, max=16),
     cache_dir: Path | None = Option(None, "--cache-dir"),
@@ -563,14 +538,7 @@ def batch(
     """Check multiple local datasets, continuing after failures."""
     from tailor.batch import batch_check
 
-    options = _options(
-        metadata_only=metadata_only,
-        fail_on_warn=fail_on_warn,
-        fail_on_skip=fail_on_skip,
-        io_timeout=io_timeout,
-        profile=profile,
-        episodes=episodes,
-    )
+    options = _options(ctx, "paths", "jobs", "json_output", "cache_dir")
     if cache_dir is not None:
         from tailor.video_cache import validate_batch
         from tailor.watchdog import supervise_check

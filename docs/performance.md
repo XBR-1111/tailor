@@ -90,3 +90,32 @@ time tailor check "$DATA" -p examples/video-review.yaml --json > full.json
 time tailor check "$DATA" -p examples/video-review.yaml --json --cache-dir ./review-cache > cached.json
 cmp full.json cached.json
 ```
+
+## Batch worker reuse versus `dc32ae9`
+
+On the same arm64 Mac with Python 3.12.12, each run started a fresh
+`python -m tailor.cli` process. Times include startup and captured JSON output.
+The table gives the median of three runs per revision, without a video cache
+or an I/O deadline. Deep video analysis was off. All four JSON outputs matched
+the baseline byte for byte.
+
+| Workload | Before (s) | After (s) | Speedup |
+| --- | ---: | ---: | ---: |
+| 65 directories, batch, metadata only | 23.302 | 0.318 | 73.3× |
+| 65 directories, batch, default settings | 35.123 | 1.492 | 23.5× |
+| 65 directories, batch, four workers | 11.013 | 1.047 | 10.5× |
+| One local Unitree H1 relinked copy, check | 0.772 | 0.728 | 1.06× |
+
+To reproduce the batch inputs, use `scripts/make_fixture.py` to generate
+one clean dataset and one per `CORRUPTIONS` entry for each of v2.1 and v3.0.
+Skip v2.1 with `video-detached`. Pass the same sorted paths to
+`batch PATHS... --json`, adding `--metadata-only` or `--jobs 4` as indicated.
+The default batch accepted 24 datasets, rejected 40 and reported one input
+error (exit 2). Each worker imports dependencies once. Startup savings matter
+most for small datasets. A deadline still requires a separate process per input.
+
+For an in-memory `check_nan_inf` test, each of 300 episodes contained 500
+float32 vectors of length seven in the declared `observation.velocity` column.
+Both revisions found the injected NaN and infinity in episode 3. After one
+warmup, median time over five calls fell from 216.5 to 16.7 ms (13.0×).
+This measurement excludes file loading and other checks.

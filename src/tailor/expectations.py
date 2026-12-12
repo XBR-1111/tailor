@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pandas as pd
 
 from tailor.flicker import detect_flicker, quadrant_means
 from tailor.loader import (
@@ -255,10 +254,8 @@ def _runs(mask: np.ndarray) -> np.ndarray:
 
 
 def _longest_true_run(mask: np.ndarray) -> int:
-    if not mask.any():
-        return 0
     starts, stops = _runs(mask).T
-    return int((stops - starts).max())
+    return int((stops - starts).max(initial=0))
 
 
 def check_state_action_dims(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
@@ -285,20 +282,15 @@ def check_state_action_dims(snap: DatasetSnapshot, cfg: dict | None = None) -> C
     problems = []
     for idx, df in sorted(snap.frames.items()):
         if len(df) == 0:
-            # a readable-but-empty episode parquet: no rows to infer dims,
-            # and an empty episode is itself a defect worth naming
             problems.append((idx, "-", "empty episode file (0 rows)"))
             continue
         for col, declared in dims.items():
-            if col not in df.columns:
-                problems.append((idx, col, "column missing"))
-                continue
             matrix = snap.col_array(idx, col)
-            if matrix is None:
+            if col not in df:
+                problems.append((idx, col, "column missing"))
+            elif matrix is None:
                 problems.append((idx, col, "invalid or inconsistent numeric vectors"))
-                continue
-            dim = matrix.shape[1]
-            if declared is not None and dim != declared:
+            elif declared is not None and (dim := matrix.shape[1]) != declared:
                 problems.append((idx, col, f"dim {dim} != declared {declared}"))
     if problems:
         return _fail(
@@ -324,35 +316,38 @@ def _declared_numeric_features(features: dict) -> set[str]:
     return numeric
 
 
-def _numeric_feature_columns(df: Any, features: dict, declared_numeric: set[str]) -> list[str]:
-    out = []
-    for col in df.columns:
+def _numeric_feature_columns(df: Any, features: dict, declared_numeric: set[str]) -> Iterable[str]:
+    for col in df:
         if col in declared_numeric:
-            out.append(col)
-            continue
-        if col in features:
-            continue
-        # Keep scanning undeclared conventional sensor/action columns in older data.
-        if not (col.startswith("observation.") or col.startswith("action")):
-            continue
-        dt = df[col].dtype
-        if dt.kind in "iuf":
-            out.append(col)  # plain scalar column
-        elif dt.kind == "O" and len(df) and isinstance(df[col].iloc[0], np.ndarray):
-            out.append(col)  # fixed_size_list columns (state/action) arrive as object
-    return out
+            yield col
+        elif col not in features and col.startswith(("observation.", "action")):
+            # Older datasets can leave sensor vectors undeclared.
+            series = df[col]
+            if series.dtype.kind in "iuf" or (
+                series.dtype.kind == "O" and len(series) and isinstance(series.iloc[0], np.ndarray)
+            ):
+                yield col
 
 
 def _nonfinite_count(value: Any) -> int:
+    import pandas as pd
+
     if value is None or value is pd.NA:
         return 1
     arr = np.asarray(value)
     if arr.dtype.kind == "O" and arr.ndim:
-        # PyArrow returns nested list columns as object arrays of arrays.
-        return sum(_nonfinite_count(item) for item in arr.flat)
+        # Arrow list columns commonly contain a vector per frame. Keep the
+        # recursive path for ragged arrays, nested objects and missing values.
+        try:
+            dense = np.asarray(arr.tolist())
+        except ValueError:
+            dense = arr
+        if dense.dtype.kind not in "iuf":
+            return sum(_nonfinite_count(item) for item in arr.flat)
+        arr = dense
     if arr.dtype.kind not in "iuf":
         arr = arr.astype(float, copy=False)
-    return int((~np.isfinite(arr)).sum())
+    return arr.size - int(np.count_nonzero(np.isfinite(arr)))
 
 
 def check_nan_inf(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
@@ -474,22 +469,16 @@ def check_stats_recompute(snap: DatasetSnapshot, cfg: dict | None = None) -> Che
         if not stats or col not in next(iter(snap.frames.values())).columns:
             continue
         running = RunningStats()
-        width = None
         for idx in snap.frames:
-            arr = snap.col_array(idx, col)
-            if arr is not None:
-                if width is not None and width != arr.shape[1]:
+            if (arr := snap.col_array(idx, col)) is not None:
+                try:
+                    running.update(arr)
+                except ValueError:
                     return _fail("stats_recompute", f"{col}: inconsistent width at ep {idx}")
-                width = arr.shape[1]
-                running.update(arr)  # O(one episode) memory, never concatenates
-        if width is None:
+        if not running.count.size:
             return _fail("stats_recompute", f"{col}: no usable values")
-        for stat_name, actual in (
-            ("mean", running.mean),
-            ("std", running.std),
-            ("min", running.min),
-            ("max", running.max),
-        ):
+        for stat_name in ("mean", "std", "min", "max"):
+            actual = getattr(running, stat_name)
             decl = np.asarray(stats[stat_name], dtype=float)
             if decl.shape != actual.shape:
                 return _fail("stats_recompute", f"{col}.{stat_name}: shape mismatch")
@@ -526,18 +515,16 @@ def check_action_quality(snap: DatasetSnapshot, cfg: dict | None = None) -> Chec
     cfg = DEFAULTS["action_quality"] | (cfg or {})
     if not snap.frames:
         return _skip("action_quality", "no readable frames")
-    frozen_frames = cfg["frozen_frames"]
-    clip_run = cfg["clip_run"]
     jump_sigma = cfg["jump_sigma"]
-    jump_ratio_max = cfg["jump_ratio"]
 
     action_stats = (_declared_stats(snap) or {}).get("action", {})
-    range_edges: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    range_edges = None
     if "min" in action_stats and "max" in action_stats:
         lo = np.asarray(action_stats["min"], dtype=float)
         hi = np.asarray(action_stats["max"], dtype=float)
         if lo.shape == hi.shape:
-            range_edges = (lo, hi, np.maximum(hi - lo, 1e-9))
+            margin = 0.01 * np.maximum(hi - lo, 1e-9)
+            range_edges = lo + margin, hi - margin
 
     frozen_best: dict[int, int] = {}
     clipped_eps: list[int] = []
@@ -548,19 +535,17 @@ def check_action_quality(snap: DatasetSnapshot, cfg: dict | None = None) -> Chec
             continue
         # frozen: longest run of identical consecutive action vectors
         deltas = np.abs(np.diff(actions, axis=0))
-        same = (deltas == 0).all(axis=1)
-        longest = _longest_true_run(same)
-        if longest >= frozen_frames:
+        longest = _longest_true_run((deltas == 0).all(axis=1))
+        if longest >= cfg["frozen_frames"]:
             frozen_best[idx] = longest
         # Use declared limits. Sample minima and maxima would flag real movements.
         if range_edges is not None and range_edges[0].shape == actions.shape[1:]:
-            lo, hi, span = range_edges
-            at_edge = (actions <= lo + 0.01 * span) | (actions >= hi - 0.01 * span)
-            if any(_longest_true_run(column) >= clip_run for column in at_edge.T):
+            at_edge = (actions <= range_edges[0]) | (actions >= range_edges[1])
+            if any(_longest_true_run(column) >= cfg["clip_run"] for column in at_edge.T):
                 clipped_eps.append(idx)
         # jumps: fraction of frame-to-frame deltas beyond k sigma
         sigma = np.maximum(actions.std(axis=0), 1e-9)
-        if (deltas > jump_sigma * sigma).any(axis=1).mean() > jump_ratio_max:
+        if (deltas > jump_sigma * sigma).any(axis=1).mean() > cfg["jump_ratio"]:
             jump_eps.append(idx)
 
     findings: list[str] = []
@@ -908,13 +893,12 @@ def check_video_streams(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
         jobs = list(_probes(snap, keys, _probe))
     except OSError as exc:
         return _video_storage_failure("video_streams", exc)
-    fps_rel_tol = cfg["fps_rel_tol"]
-    duration_tol = cfg["duration_tol"]
     for key, label, _path, episodes, result in jobs:
         expected = sum(ep.get("length", 0) for ep in episodes)
         if not snap.v3:
             episodes = []
-        shape = snap.info["features"][key].get("shape", [])
+        feature = snap.info["features"][key]
+        shape = feature.get("shape", [])
         if isinstance(result, Exception):
             problems.append(f"{key}: {label} video undecodable")
             continue
@@ -952,15 +936,19 @@ def check_video_streams(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
             problems.append(f"{key} {label}: {w}x{h} vs declared {shape[1]}x{shape[0]}")
         # declared fps (info.json features) vs container fps: a silent unit
         # or profile mismatch breaks timestamp reconstruction downstream
-        declared_fps = snap.info["features"][key].get("fps")
-        if fps and declared_fps and abs(fps - declared_fps) > max(fps_rel_tol * declared_fps, 0.5):
+        declared_fps = feature.get("fps")
+        if (
+            fps
+            and declared_fps
+            and abs(fps - declared_fps) > max(cfg["fps_rel_tol"] * declared_fps, 0.5)
+        ):
             problems.append(
                 f"{key} {label}: container {fps:g} fps vs declared {declared_fps:g} fps"
             )
         # frames/fps vs header duration: a header claiming far more than the
         # file decodes to means the recording was cut off before finalising
         gap = _duration_gap_ratio(frames, fps, duration)
-        if gap is not None and gap > duration_tol:
+        if gap is not None and gap > cfg["duration_tol"]:
             problems.append(
                 f"{key} {label}: decodes to ~{frames / (fps or 1):.1f}s but header "
                 f"says {duration:.1f}s ({gap:.0%} truncated)"
@@ -1443,21 +1431,53 @@ def check_video_content(
     return _ok("video_content", msg, **details)
 
 
+def check_video_sync(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
+    """Compare camera coverage durations. File-local offsets have independent origins."""
+    cfg = DEFAULTS["video_sync"] | (cfg or {})
+    if snap.info is None or snap.episodes is None:
+        return _skip("video_sync", "info.json or episode metadata unreadable")
+    if not snap.v3:
+        return _skip(
+            "video_sync",
+            "v2.x stores no per-camera timestamps in metadata (videos are cut per episode)",
+        )
+    keys = _video_keys(snap.info)
+    if len(keys) < 2:
+        return _ok("video_sync", "single video stream, nothing to sync")
+    tolerance = cfg["tolerance"]
+    problems: list[tuple] = []
+    for ep in snap.episodes:
+        idx = ep.get("episode_index")
+        durations = []
+        for key in keys:
+            if span := _video_span(ep, key):
+                durations.append(span[1] - span[0])
+            else:
+                problems.append((idx, key, "missing or invalid camera timestamps"))
+        if len(durations) > 1 and (spread := max(durations) - min(durations)) > tolerance:
+            problems.append((idx, f"camera duration spread {spread:.3f}s > {tolerance:.3f}s"))
+    if problems:
+        episodes = sorted({p[0] for p in problems if isinstance(p[0], int)})
+        return _warn(
+            "video_sync",
+            f"{len(episodes)} episode(s) with missing, invalid, or unequal camera durations",
+            problems=problems[:10],
+            episodes=episodes,
+        )
+    return _ok("video_sync", f"{len(keys)} camera durations agree within {tolerance:.3f}s")
+
+
 def check_zero_variance(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
     cfg = DEFAULTS["zero_variance"] | (cfg or {})
     if not snap.frames:
         return _skip("zero_variance", "no readable frames")
     eps = cfg["eps"]
-    flat = []
+    flat: list[tuple[int, str, int]] = []
     for idx in sorted(snap.frames):
         for col in ("observation.state", "action"):
             arr = snap.col_array(idx, col)
-            if arr is None:
-                continue
-            dead = np.where(arr.std(axis=0) < eps)[0].tolist()
-            if dead:
-                for dim in dead:
-                    flat.append((idx, col, dim))
+            if arr is not None:
+                flat.extend((idx, col, int(dim)) for dim in np.flatnonzero(arr.std(axis=0) < eps))
     if flat:
         return _warn(
             "zero_variance",
@@ -1472,13 +1492,11 @@ def check_schema_consistency(snap: DatasetSnapshot, cfg: dict | None = None) -> 
     if len(snap.frames) < 2:
         return _skip("schema_consistency", "need >=2 readable episodes to compare")
     problems = []
-    ref_idx = min(snap.frames)
-    ref = snap.frames[ref_idx]
+    frames = iter(sorted(snap.frames.items()))
+    ref_idx, ref = next(frames)
     ref_cols = list(ref.columns)
-    ref_dtypes = {c: str(ref[c].dtype) for c in ref.columns}
-    for idx, df in sorted(snap.frames.items()):
-        if idx == ref_idx:
-            continue
+    ref_dtypes = {c: str(ref[c].dtype) for c in ref_cols}
+    for idx, df in frames:
         if list(df.columns) != ref_cols:
             missing = [c for c in ref_cols if c not in df.columns]
             extra = [c for c in df.columns if c not in ref_cols]
@@ -1720,73 +1738,11 @@ def check_splits(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
     return _ok("splits", f"{len(ranges)} disjoint splits")
 
 
-def check_video_sync(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    """Compare camera coverage durations. File-local offsets have independent origins."""
-    cfg = DEFAULTS["video_sync"] | (cfg or {})
-    if snap.info is None or snap.episodes is None:
-        return _skip("video_sync", "info.json or episode metadata unreadable")
-    if not snap.v3:
-        return _skip(
-            "video_sync",
-            "v2.x stores no per-camera timestamps in metadata (videos are cut per episode)",
-        )
-    keys = _video_keys(snap.info)
-    if len(keys) < 2:
-        return _ok("video_sync", "single video stream, nothing to sync")
-    tolerance = cfg["tolerance"]
-    problems: list[tuple] = []
-    for ep in snap.episodes:
-        idx = ep.get("episode_index")
-        durations = []
-        for key in keys:
-            if span := _video_span(ep, key):
-                durations.append(span[1] - span[0])
-            else:
-                problems.append((idx, key, "missing or invalid camera timestamps"))
-        if len(durations) > 1 and (spread := max(durations) - min(durations)) > tolerance:
-            problems.append((idx, f"camera duration spread {spread:.3f}s > {tolerance:.3f}s"))
-    if problems:
-        episodes = sorted({p[0] for p in problems if isinstance(p[0], int)})
-        return _warn(
-            "video_sync",
-            f"{len(episodes)} episode(s) with missing, invalid, or unequal camera durations",
-            problems=problems[:10],
-            episodes=episodes,
-        )
-    return _ok("video_sync", f"{len(keys)} camera durations agree within {tolerance:.3f}s")
-
-
-# Registry order is the report order.
+# Public check_* functions are checks in definition order. Helpers use a leading _.
 EXPECTATIONS: dict[str, Expectation] = {
-    f.__name__.removeprefix("check_"): f
-    for f in (
-        check_info_json,
-        check_codebase_version,
-        check_fps,
-        check_episodes_metadata,
-        check_episode_files,
-        check_total_frames,
-        check_episode_lengths,
-        check_task_indices,
-        check_state_action_dims,
-        check_nan_inf,
-        check_timestamps,
-        check_stats_recompute,
-        check_action_quality,
-        check_video_files,
-        check_video_streams,
-        check_video_black,
-        check_video_content,
-        check_video_sync,
-        check_zero_variance,
-        check_schema_consistency,
-        check_frame_continuity,
-        check_index_column,
-        check_training_readiness,
-        check_portability,
-        check_duplicate_episodes,
-        check_splits,
-    )
+    name.removeprefix("check_"): fn
+    for name, fn in globals().items()
+    if name.startswith("check_") and callable(fn) and fn.__module__ == __name__
 }
 
 

@@ -1,6 +1,7 @@
 """Exercise each new workflow at its public CLI boundary."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,35 @@ def test_batch_preserves_order_and_continues(tmp_path):
     assert [r["exit_code"] for r in report["results"]] == [1, 2, 0]
     assert report["total"] == 3
     assert report["accepted"] == report["errors"] == report["rejected"] == 1
+
+
+def test_batch_reuses_worker_and_recovers_after_crash(tmp_path, monkeypatch):
+    good = make_fixture(tmp_path).rename(tmp_path / "数据 集")
+    bad = make_fixture(tmp_path, "nan")
+    crash = make_fixture(tmp_path, "missing-file").rename(tmp_path / "crash")
+    log = tmp_path / "workers"
+    (tmp_path / "sitecustomize.py").write_text(
+        f"""
+import os
+from tailor.expectations import EXPECTATIONS
+original = EXPECTATIONS["video_files"]
+def probe(snap, cfg):
+    with open({str(log)!r}, "a") as f:
+        print(os.getpid(), file=f)
+    if snap.root.name == "crash":
+        os._exit(7)
+    return original(snap, cfg)
+EXPECTATIONS["video_files"] = probe
+"""
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path) + os.pathsep + os.getenv("PYTHONPATH", ""))
+    result = runner.invoke(app, ["batch", *map(str, [good, bad, crash, good]), "--json"])
+    assert result.exit_code == 2, result.output
+    rows = json.loads(result.stdout)["results"]
+    assert [r["exit_code"] for r in rows] == [0, 1, 2, 0]
+    assert rows[0] == rows[-1]
+    first, second, failed, last = log.read_text().splitlines()
+    assert first == second == failed != last
 
 
 def test_batch_options_are_forwarded(tmp_path):

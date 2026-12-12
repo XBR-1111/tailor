@@ -41,17 +41,8 @@ DEFAULTS: dict = {
 
 # severities a profile may remap; PASS is never remappable
 _REMAPPABLE = {Status.WARN, Status.FAIL}
-_INTEGER_OPTIONS = frozenset(
-    [
-        "min",
-        "chunk_size",
-        "frozen_frames",
-        "clip_run",
-        "head_frames",
-        "tail_frames",
-        "frame_tolerance",
-    ]
-)
+_POSITIVE_COUNTS = {"chunk_size", "frozen_frames", "clip_run", "head_frames", "tail_frames"}
+_NONNEGATIVE_COUNTS = {"min", "frame_tolerance"}
 
 
 class ProfileError(Exception):
@@ -86,10 +77,10 @@ def _validate_value(name: str, key: str, value: object) -> None:
         if isinstance(value, list) and all(v in ("prefix", "mid", "suffix") for v in value):
             return
         expected = "a list of prefix, mid or suffix"
-    elif key in _INTEGER_OPTIONS:
+    elif key in _POSITIVE_COUNTS or key in _NONNEGATIVE_COUNTS:
         if key == "chunk_size" and value is None:
             return
-        lower = 0 if key in ("frame_tolerance", "min") else 1
+        lower = int(key in _POSITIVE_COUNTS)
         if type(value) is int and value >= lower:
             return
         expected = f"an integer >= {lower}"

@@ -176,7 +176,9 @@ See [detached video fixture](checks.md#detached-video-fixture) for a synthetic e
 tailor batch ./day1 ./day2 --jobs 2 --io-timeout 120 --json > batch.json
 ```
 
-Supply one or more local dataset paths. Each check runs in a separate process.
+Supply one or more local dataset paths. The batch reuses up to
+`--jobs` worker processes. Workers read each dataset afresh and report in input order.
+With `--io-timeout`, each dataset gets a dedicated subprocess and its own deadline.
 `--jobs` limits concurrency (1 by default, up to 16). The timeout applies to
 each dataset independently. `--episodes` selects the same IDs in every input.
 A shared `--cache-dir` must be outside every dataset. With a timeout, the batch

@@ -429,10 +429,13 @@ def test_nan_inf_covers_extra_numeric_columns(tmp_path: Path) -> None:
     df["observation.elbow_pos"] = np.linspace(0.0, 1.0, len(df))
     df["observation.language"] = pd.Series(["grab the cup"] * len(df), dtype=object)
     df.loc[df.index[3], "observation.elbow_pos"] = np.nan
+    df["observation.ragged"] = [np.zeros(2)] * len(df)
+    df.at[df.index[0], "observation.ragged"] = np.array([np.inf])
+    df.at[df.index[1], "observation.ragged"] = pd.NA
     snap.frames[idx] = df
     r = check_nan_inf(snap)
     assert r.status == Status.FAIL, r.message
-    assert any("elbow_pos" in str(b) for b in r.details.get("bad", []))
+    assert r.details["bad"] == [(idx, "observation.elbow_pos", 1), (idx, "observation.ragged", 2)]
 
 
 @pytest.mark.parametrize("fmt", ["v2.1", "v3.0"])

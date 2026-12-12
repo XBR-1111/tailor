@@ -2,10 +2,8 @@
 
 import hashlib
 import math
-import shutil
 from dataclasses import asdict
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import av
 import pyarrow as pa
@@ -19,9 +17,10 @@ from tailor.expectations import (
     _video_span,
     run_all,
 )
-from tailor.ledger import append_event
+from tailor.ledger import publish
 from tailor.loader import load_snapshot
 from tailor.model import DatasetSnapshot, Status
+from tailor.source import stage_dataset
 
 
 def _digest(path: Path) -> str:
@@ -57,15 +56,10 @@ def _verify_candidate(path: Path, size: tuple[int, int], fps: float, length: int
 
 def plan_relink(snap: DatasetSnapshot) -> list[dict]:
     """Only propose a unique sequential successor covering one complete last episode."""
-    if not snap.episodes or not snap.info or snap.info.get("codebase_version") != "v3.0":
+    if not snap.episodes or not snap.info or not snap.v3:
         raise ValueError("relink requires a readable LeRobot v3.0 dataset")
-    fps = snap.info.get("fps")
-    if (
-        not isinstance(fps, (float, int))
-        or isinstance(fps, bool)
-        or not math.isfinite(fps)
-        or fps <= 0
-    ):
+    fps = snap.fps
+    if fps is None:
         raise ValueError("invalid fps")
     last = snap.episodes[-1]
     length = last["length"]
@@ -179,12 +173,7 @@ def relink(source: Path, output: Path | None, *, apply: bool, profile: dict | No
     if not apply or not changes:
         return report
     assert output is not None
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".tailor-relink-", dir=output.parent) as tmp:
-        staged = Path(tmp) / "dataset"
-        shutil.copytree(source, staged, symlinks=True, ignore=shutil.ignore_patterns(".cache"))
-        if any(p.is_symlink() for p in staged.rglob("*")):
-            raise ValueError("staged copy contains symbolic links")
+    with stage_dataset(source, output) as staged:
         if plan_relink(load_snapshot(staged, metadata_only=True)) != changes:
             raise ValueError("candidate changed while copying")
         metadata = _update_metadata(staged, changes)
@@ -200,12 +189,7 @@ def relink(source: Path, output: Path | None, *, apply: bool, profile: dict | No
         ):
             report["status"] = "rejected"
             return report
-        append_event(
-            staged,
-            {"op": "relink", "source": source.name, "changes": changes, "metadata": metadata},
-        )
-        if output.exists() or output.is_symlink():
-            raise ValueError("output appeared during verification")
-        staged.rename(output)
+        event = {"op": "relink", "source": source.name, "changes": changes, "metadata": metadata}
+        publish(staged, output, event)
         report.update(status="accepted", output=str(output))
     return report

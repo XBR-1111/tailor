@@ -17,6 +17,14 @@ class FlickerSpan:
     frequency_hz: float
     brightness_rms: float
 
+    def as_dict(self) -> dict[str, float]:
+        return {
+            "start_s": round(self.start_s, 3),
+            "end_s": round(self.end_s, 3),
+            "frequency_hz": round(self.frequency_hz, 2),
+            "brightness_rms": round(self.brightness_rms, 2),
+        }
+
 
 def quadrant_means(gray: np.ndarray) -> list[float]:
     """Use several regions so a local light or moving object alone cannot trigger a hit."""
@@ -68,12 +76,7 @@ def _window_peak(
 
 
 def detect_flicker(
-    times: np.ndarray,
-    brightness: np.ndarray,
-    *,
-    min_hz: float,
-    min_rms: float,
-    window_s: float,
+    times: np.ndarray, brightness: np.ndarray, *, min_hz: float, min_rms: float, window_s: float
 ) -> tuple[list[FlickerSpan], int]:
     """Return episode-relative flagged spans and the count of analyzable windows."""
     if len(times) < MIN_FRAMES:

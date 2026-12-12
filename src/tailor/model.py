@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
+from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import StrEnum
+from sys import float_info
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -29,12 +33,7 @@ class Status(StrEnum):
 
 @dataclass
 class CheckResult:
-    """Outcome of one expectation against one dataset snapshot.
-
-    When a finding can be resolved by dropping specific episodes,
-    `details["episodes"]` carries the full list of their IDs for filtering.
-    Human-readable examples can be limited independently.
-    """
+    """Keep all actionable IDs in details["episodes"], even when examples are truncated."""
 
     name: str
     status: Status
@@ -44,15 +43,7 @@ class CheckResult:
 
 @dataclass
 class DatasetSnapshot:
-    """Everything an expectation is allowed to look at.
-
-    Loaded lazily and defensively: a dataset that cannot even be read yields
-    None fields, and expectations degrade to FAIL instead of crashing.
-
-    Column access goes through col_array()/trajectory_digest() — both cache
-    their conversions so the frame-walking checks convert each episode column
-    to a numpy array exactly once per run, no matter how many checks read it.
-    """
+    """Normalized metadata and sampled frames. Cache conversions per episode and column."""
 
     root: Any  # pathlib.Path
     info: dict | None = None
@@ -72,36 +63,41 @@ class DatasetSnapshot:
     def readable(self) -> bool:
         return self.info is not None and self.episodes is not None
 
-    def col_array(self, idx: int, col: str) -> np.ndarray | None:
-        """(n_frames, dim) float64 array of one episode column, cached.
+    @property
+    def v3(self) -> bool:
+        return (self.info or {}).get("codebase_version") == "v3.0"
 
-        None when the episode is unreadable, empty, or lacks the column —
-        callers treat that as 'cannot judge', matching the defensive style.
-        """
-        key = (idx, col)
+    @property
+    def fps(self) -> float | None:
+        value = (self.info or {}).get("fps")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return value if 0 < value <= float_info.max else None
+
+    def col_array(self, idx: int, col: str) -> np.ndarray | None:
+        """Cache valid matrices as well as failed conversions."""
+        key = idx, col
         if key not in self._col_cache:
             df = self.frames.get(idx)
-            if df is None or col not in df.columns or len(df) == 0:
-                self._col_cache[key] = None
-            else:
-                try:
-                    matrix = numeric_matrix(df[col])
-                except (TypeError, ValueError, OverflowError):
-                    matrix = None
-                if matrix is not None and (matrix.ndim != 2 or not matrix.shape[1]):
-                    matrix = None
-                self._col_cache[key] = matrix
+            matrix = None
+            if df is not None and len(df) and col in df:
+                with suppress(TypeError, ValueError, OverflowError):
+                    arr = numeric_matrix(df[col])
+                    if arr.ndim == 2 and arr.shape[1]:
+                        matrix = arr
+            self._col_cache[key] = matrix
         return self._col_cache[key]
 
-    def trajectory_digest(self, idx: int) -> str | None:
-        """Byte-level digest of one episode's state+action trajectory.
+    def duplicate_groups(self, ids: Iterable[int]) -> list[list[int]]:
+        """First eligible episode wins, even if earlier copies were excluded."""
+        groups: dict[str, list[int]] = {}
+        for idx in sorted(ids):
+            if digest := self.trajectory_digest(idx):
+                groups.setdefault(digest, []).append(idx)
+        return [group for group in groups.values() if len(group) > 1]
 
-        Shared by the duplicate_episodes check (Accept) and --dedupe (Cut) so
-        the two can never disagree about what counts as a duplicate. float64
-        coercion first: identical trajectories stored as float32/float64 must
-        hash equal, and NaN bytes hash equal to NaN bytes (which is the
-        desired identity here).
-        """
+    def trajectory_digest(self, idx: int) -> str | None:
+        """Hash state/action as float64 with shape tags so storage precision alone is ignored."""
         import numpy as np
 
         h = hashlib.sha256()
@@ -117,7 +113,5 @@ class DatasetSnapshot:
 
 def summarize(results: list[CheckResult]) -> tuple[int, int, int]:
     """(failures, warns, passes) — drives both the report footer and the exit code."""
-    fails = sum(r.status == Status.FAIL for r in results)
-    warns = sum(r.status == Status.WARN for r in results)
-    passes = sum(r.status == Status.PASS for r in results)
-    return fails, warns, passes
+    counts = Counter(r.status for r in results)
+    return counts[Status.FAIL], counts[Status.WARN], counts[Status.PASS]

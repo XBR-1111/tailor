@@ -1,14 +1,5 @@
-"""Acceptance expectations for LeRobot v2.x datasets.
+"""LeRobot v2/v3 checks. Missing prerequisites yield SKIP so other checks can run."""
 
-Each expectation is a pure function DatasetSnapshot -> CheckResult, registered
-by name in EXPECTATIONS. Expectations degrade to SKIP when the inputs they
-need were unreadable, so one broken file never hides other findings.
-
-The v0.1 suite targets distributed datasets ("does the package match the
-label"): format compliance, metadata-vs-data consistency, integrity.
-"""
-
-import json
 import math
 import os
 import re
@@ -16,23 +7,27 @@ from bisect import bisect_left
 from collections.abc import Callable, Iterable
 from errno import ELOOP, ENOENT, ENOTDIR
 from functools import partial
-from itertools import pairwise
+from itertools import combinations, pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 
 from tailor.flicker import detect_flicker, quadrant_means
-from tailor.loader import SUPPORTED_VERSIONS, _episode_parquet_path, _v3_episode_shard
+from tailor.loader import (
+    _episode_parquet_path,
+    _v3_episode_shard,
+    read_json_object,
+)
 from tailor.model import CheckResult, DatasetSnapshot, Status
+from tailor.profile import DEFAULTS, remap
 
 if TYPE_CHECKING:
     import av
 
 Expectation = Callable[[DatasetSnapshot, dict], CheckResult]
 
-T = TypeVar("T")
 
 # frames, width, height, fps, duration_s, interlaced, rotation_deg
 ProbeResult = tuple[int, int, int, float | None, float | None, bool | None, float | None]
@@ -71,7 +66,6 @@ def _episode_ids(indices: Iterable[object]) -> list[int]:
 
 
 def check_info_json(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
     if snap.info is None:
         return _fail("info_json", "meta/info.json missing or not valid JSON")
     features = snap.info.get("features", {})
@@ -85,10 +79,10 @@ def _plural(n: int, word: str) -> str:
 
 
 def check_codebase_version(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
+    cfg = DEFAULTS["codebase_version"] | (cfg or {})
     if snap.info is None:
         return _skip("codebase_version", "info.json unreadable")
-    allowed = tuple(cfg.get("allowed", SUPPORTED_VERSIONS))
+    allowed = tuple(cfg["allowed"])
     version = snap.info.get("codebase_version")
     if version is None:
         return _fail("codebase_version", "codebase_version field missing")
@@ -102,18 +96,12 @@ def check_codebase_version(snap: DatasetSnapshot, cfg: dict | None = None) -> Ch
 
 
 def check_fps(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
     if snap.info is None:
         return _skip("fps", "info.json unreadable")
-    fps = snap.info.get("fps")
-    if (
-        not isinstance(fps, (int, float))
-        or isinstance(fps, bool)
-        or not math.isfinite(fps)
-        or fps <= 0
-    ):
-        return _fail("fps", f"fps must be a positive number, got {fps!r}")
-    allowed = cfg.get("allowed")
+    fps = snap.fps
+    if fps is None:
+        return _fail("fps", f"fps must be a positive number, got {snap.info.get('fps')!r}")
+    allowed = (cfg or {}).get("allowed")
     if allowed is not None and fps not in allowed:
         return _fail("fps", f"fps={fps} outside allowed set {sorted(allowed)}")
     if fps < 1:
@@ -122,10 +110,9 @@ def check_fps(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
 
 
 def check_episodes_metadata(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
     if snap.episodes is None:
         return _fail("episodes_metadata", "meta/episodes.jsonl missing or not valid JSONL")
-    if len(snap.episodes) == 0:
+    if not snap.episodes:
         return _fail("episodes_metadata", "episodes.jsonl is empty")
     total = (snap.info or {}).get("total_episodes")
     if total is not None and (type(total) is not int or total != len(snap.episodes)):
@@ -136,7 +123,6 @@ def check_episodes_metadata(snap: DatasetSnapshot, cfg: dict | None = None) -> C
 
 
 def check_episode_files(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
     if snap.metadata_only:
         return _skip("episode_files", "metadata-only run; use --full to check Parquet files")
     if not (snap.root / "data").is_dir():
@@ -151,67 +137,45 @@ def check_episode_files(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
             f"{len(errors)} invalid data file(s); {path}: {reason}",
             problems=dict(errors[:20]),
         )
-    version = (snap.info or {}).get("codebase_version")
-    if version == "v3.0":
-        # v3 stores episodes back-to-back in chunk/file shards; episode meta
-        # carries the shard pointer, so existence is checked per shard.
-        referenced: set[Path] = set()
-        shards_by_episode: list[tuple[int, Path]] = []
-        missing_shards = set()
-        for ep in snap.episodes:
-            shard = _v3_episode_shard(snap.root, ep)
-            if shard is None:
-                missing_shards.add("unresolved shard pointer")
-                continue
-            referenced.add(shard)
-            idx = ep.get("episode_index")
-            if isinstance(idx, int):
-                shards_by_episode.append((idx, shard))
-            if not shard.is_file():
-                missing_shards.add(str(shard.relative_to(snap.root)))
-        if missing_shards:
-            return _fail(
-                "episode_files",
-                f"{len(missing_shards)} data shard(s) missing",
-                missing=sorted(missing_shards)[:20],
-            )
-        orphans = [
-            str(shard.relative_to(snap.root))
-            for shard in sorted((snap.root / "data").glob("chunk-*/file-*.parquet"))
-            if shard not in referenced
+    if not snap.v3:
+        missing = [
+            ep.get("episode_index")
+            for ep in snap.episodes
+            if not _episode_parquet_path(snap.root, ep.get("episode_index", -1)).is_file()
         ]
-        if orphans:
+        if missing:
+            msg = f"{len(missing)} episode parquet file(s) missing"
+            return _fail("episode_files", msg, missing=missing[:20])
+        return _ok("episode_files")
+
+    shards = [(ep.get("episode_index"), _v3_episode_shard(snap.root, ep)) for ep in snap.episodes]
+    paths = {path for _, path in shards}
+    absent = {
+        str(p.relative_to(snap.root)) if p else "unresolved shard pointer"
+        for p in paths
+        if p is None or not p.is_file()
+    }
+    if absent:
+        msg = f"{len(absent)} data shard(s) missing"
+        return _fail("episode_files", msg, missing=sorted(absent)[:20])
+    files = (snap.root / "data").glob("chunk-*/file-*.parquet")
+    orphans = sorted(str(p.relative_to(snap.root)) for p in files if p not in paths)
+    if orphans:
+        msg = f"{len(orphans)} data shard(s) on disk not referenced by any episode"
+        return _fail("episode_files", msg, orphans=orphans[:20])
+    ordered = sorted((i, p) for i, p in shards if isinstance(i, int) and p is not None)
+    for (_, previous), (idx, current) in pairwise(ordered):
+        if current < previous:
             return _fail(
                 "episode_files",
-                f"{len(orphans)} data shard(s) on disk not referenced by any episode",
-                orphans=orphans[:20],
+                f"episode order across data shards is incorrect at episode {idx}",
+                previous_shard=str(previous.relative_to(snap.root)),
+                current_shard=str(current.relative_to(snap.root)),
             )
-        shards_by_episode.sort()
-        for (_, previous), (idx, current) in pairwise(shards_by_episode):
-            if current < previous:
-                return _fail(
-                    "episode_files",
-                    f"episode order across data shards is incorrect at episode {idx}",
-                    previous_shard=str(previous.relative_to(snap.root)),
-                    current_shard=str(current.relative_to(snap.root)),
-                )
-        return _ok("episode_files")
-    missing = [
-        ep.get("episode_index")
-        for ep in snap.episodes
-        if not _episode_parquet_path(snap.root, ep.get("episode_index", -1)).is_file()
-    ]
-    if missing:
-        return _fail(
-            "episode_files",
-            f"{len(missing)} episode parquet file(s) missing",
-            missing=missing[:20],
-        )
     return _ok("episode_files")
 
 
 def check_total_frames(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
     if snap.info is None or snap.episodes is None:
         return _skip("total_frames", "info.json or episodes.jsonl unreadable")
     declared = snap.info.get("total_frames")
@@ -227,31 +191,20 @@ def check_total_frames(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckR
 
 
 def check_episode_lengths(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
     if snap.episodes is None:
         return _skip("episode_lengths", "episodes.jsonl unreadable")
-    bad = [ep.get("episode_index") for ep in snap.episodes if not ep.get("length", 0) > 0]
-    if bad:
-        return _fail(
-            "episode_lengths",
-            f"{len(bad)} episode(s) with length<=0",
-            bad=bad[:20],
-            episodes=_episode_ids(bad),
-        )
-    minimum = cfg.get("min", 2)
-    short = [ep.get("episode_index") for ep in snap.episodes if 0 < ep.get("length", 0) < minimum]
-    if short:
-        return _warn(
-            "episode_lengths",
-            f"{len(short)} very short episode(s) (<{minimum} frames) will break chunked sampling",
-            short=short[:20],
-            episodes=_episode_ids(short),
-        )
+    minimum = (DEFAULTS["episode_lengths"] | (cfg or {}))["min"]
+    lengths = [(ep.get("episode_index"), ep.get("length", 0)) for ep in snap.episodes]
+    if bad := [idx for idx, n in lengths if n <= 0]:
+        msg = f"{len(bad)} episode(s) with length<=0"
+        return _fail("episode_lengths", msg, bad=bad[:20], episodes=_episode_ids(bad))
+    if short := [idx for idx, n in lengths if n < minimum]:
+        msg = f"{len(short)} very short episode(s) (<{minimum} frames) will break chunked sampling"
+        return _warn("episode_lengths", msg, short=short[:20], episodes=_episode_ids(short))
     return _ok("episode_lengths")
 
 
 def check_task_indices(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
     if snap.episodes is None or snap.tasks is None:
         return _skip("task_indices", "episodes.jsonl or tasks.jsonl unreadable")
     total_tasks = len(snap.tasks)
@@ -295,14 +248,17 @@ def _feature_dim(feature: Any) -> int | None:
     return None
 
 
+def _runs(mask: np.ndarray) -> np.ndarray:
+    """Half-open [start, stop) runs of true values, including both edges."""
+    padded = np.concatenate(([False], mask, [False]))
+    return np.flatnonzero(padded[1:] != padded[:-1]).reshape(-1, 2)
+
+
 def _longest_true_run(mask: np.ndarray) -> int:
-    """Longest run of consecutive True values in a 1-D boolean array."""
     if not mask.any():
         return 0
-    # a True inside the padded array guarantees >= 2 rising/falling edges,
-    # so the pairwise edge distances below are always well-defined
-    edges = np.flatnonzero(np.diff(np.concatenate([[0], mask.view(np.int8), [0]])))
-    return int((edges[1::2] - edges[0::2]).max())
+    starts, stops = _runs(mask).T
+    return int((stops - starts).max())
 
 
 def check_state_action_dims(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
@@ -327,8 +283,7 @@ def check_state_action_dims(snap: DatasetSnapshot, cfg: dict | None = None) -> C
         return _skip("state_action_dims", "neither observation.state nor action is declared")
 
     problems = []
-    for idx in sorted(snap.frames):
-        df = snap.frames[idx]
+    for idx, df in sorted(snap.frames.items()):
         if len(df) == 0:
             # a readable-but-empty episode parquet: no rows to infer dims,
             # and an empty episode is itself a defect worth naming
@@ -411,18 +366,9 @@ def check_nan_inf(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult
     unreadable = []
     for idx, df in sorted(snap.frames.items()):
         for col in _numeric_feature_columns(df, features, declared_numeric):
-            values = df[col].to_numpy()
-            if col in ("observation.state", "action"):
-                try:
-                    # Other checks reuse these two arrays. Custom features can be read in place.
-                    cached = snap.col_array(idx, col)
-                except (TypeError, ValueError, OverflowError):
-                    pass
-                else:
-                    if cached is not None:
-                        values = cached
+            cached = snap.col_array(idx, col) if col in ("observation.state", "action") else None
             try:
-                n_bad = _nonfinite_count(values)
+                n_bad = _nonfinite_count(df[col].to_numpy() if cached is None else cached)
             except (TypeError, ValueError, OverflowError):
                 unreadable.append((idx, col))
                 continue
@@ -442,23 +388,17 @@ def check_nan_inf(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult
 
 
 def check_timestamps(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
+    cfg = DEFAULTS["timestamps"] | (cfg or {})
     if snap.info is None or not snap.frames:
         return _skip("timestamps", "no readable frames or fps unknown")
-    fps = snap.info.get("fps")
-    if (
-        not isinstance(fps, (int, float))
-        or isinstance(fps, bool)
-        or not math.isfinite(fps)
-        or fps <= 0
-    ):
+    fps = snap.fps
+    if fps is None:
         return _skip("timestamps", "fps invalid, cannot check spacing")
     expected_dt = 1.0 / fps
-    tolerance = cfg.get("spacing_tolerance", 0.1)
+    tolerance = cfg["spacing_tolerance"]
     problems = []
     spacing_warns = []
-    for idx in sorted(snap.frames):
-        df = snap.frames[idx]
+    for idx, df in sorted(snap.frames.items()):
         if "timestamp" not in df.columns:
             problems.append((idx, "timestamp column missing"))
             continue
@@ -469,8 +409,6 @@ def check_timestamps(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRes
             continue
         if not np.isfinite(ts).all():
             problems.append((idx, "non-finite timestamps"))
-            continue
-        if ts.size < 2:
             continue
         diffs = np.diff(ts)
         if (diffs <= 0).any():
@@ -483,7 +421,7 @@ def check_timestamps(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRes
             "timestamps",
             "timestamp problems",
             problems=problems[:10],
-            episodes=sorted({p[0] for p in problems if isinstance(p[0], int)}),
+            episodes=_episode_ids(p[0] for p in problems),
         )
     if spacing_warns:
         return _warn(
@@ -497,13 +435,10 @@ def check_timestamps(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRes
 
 def _declared_stats(snap: DatasetSnapshot) -> dict | None:
     """meta/stats.json if present (both v2.x and v3.0 keep it there)."""
-    path = snap.root / "meta" / "stats.json"
-    if not path.is_file():
+    data = read_json_object(snap.root / "meta" / "stats.json")
+    if data is None:
         return None
     try:
-        data = json.loads(path.read_text())
-        if not isinstance(data, dict):
-            return None
         for col in ("action", "observation.state"):
             if col not in data:
                 continue
@@ -519,7 +454,7 @@ def _declared_stats(snap: DatasetSnapshot) -> dict | None:
 
 
 def check_stats_recompute(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
+    cfg = DEFAULTS["stats_recompute"] | (cfg or {})
     if not snap.frames:
         return _skip("stats_recompute", "no readable frames")
     declared = _declared_stats(snap)
@@ -530,7 +465,7 @@ def check_stats_recompute(snap: DatasetSnapshot, cfg: dict | None = None) -> Che
                 "stats_recompute", "invalid or incomplete numeric stats in meta/stats.json"
             )
         return _skip("stats_recompute", "meta/stats.json missing (informational)")
-    mean_tol = cfg.get("mean_tolerance", 0.05)
+    mean_tol = cfg["mean_tolerance"]
     from tailor.stats import RunningStats
 
     drift_report = []
@@ -588,15 +523,14 @@ def check_stats_recompute(snap: DatasetSnapshot, cfg: dict | None = None) -> Che
 
 
 def check_action_quality(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
+    cfg = DEFAULTS["action_quality"] | (cfg or {})
     if not snap.frames:
         return _skip("action_quality", "no readable frames")
-    frozen_frames = cfg.get("frozen_frames", 10)
-    clip_run = cfg.get("clip_run", 5)
-    jump_sigma = cfg.get("jump_sigma", 8)
-    jump_ratio_max = cfg.get("jump_ratio", 0.01)
+    frozen_frames = cfg["frozen_frames"]
+    clip_run = cfg["clip_run"]
+    jump_sigma = cfg["jump_sigma"]
+    jump_ratio_max = cfg["jump_ratio"]
 
-    # one read of stats.json for the whole check, not one per episode
     action_stats = (_declared_stats(snap) or {}).get("action", {})
     range_edges: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
     if "min" in action_stats and "max" in action_stats:
@@ -605,7 +539,6 @@ def check_action_quality(snap: DatasetSnapshot, cfg: dict | None = None) -> Chec
         if lo.shape == hi.shape:
             range_edges = (lo, hi, np.maximum(hi - lo, 1e-9))
 
-    frozen_eps: list[int] = []
     frozen_best: dict[int, int] = {}
     clipped_eps: list[int] = []
     jump_eps: list[int] = []
@@ -618,31 +551,23 @@ def check_action_quality(snap: DatasetSnapshot, cfg: dict | None = None) -> Chec
         same = (deltas == 0).all(axis=1)
         longest = _longest_true_run(same)
         if longest >= frozen_frames:
-            frozen_eps.append(idx)
             frozen_best[idx] = longest
-        # clipped: saturation shows as one dim STAYING at the declared range
-        # edge, not as any single frame near it (smooth trajectories touch
-        # edges naturally). Longest per-dim run within 1% of the declared
-        # range (stats.json) must stay under clip_run frames. In-sample
-        # min/max would flag extreme frames by construction, so no declared
-        # stats means this sub-check is skipped.
+        # Use declared limits. Sample minima and maxima would flag real movements.
         if range_edges is not None and range_edges[0].shape == actions.shape[1:]:
             lo, hi, span = range_edges
             at_edge = (actions <= lo + 0.01 * span) | (actions >= hi - 0.01 * span)
-            for dim in range(at_edge.shape[1]):
-                if _longest_true_run(at_edge[:, dim]) >= clip_run:
-                    clipped_eps.append(idx)
-                    break
+            if any(_longest_true_run(column) >= clip_run for column in at_edge.T):
+                clipped_eps.append(idx)
         # jumps: fraction of frame-to-frame deltas beyond k sigma
         sigma = np.maximum(actions.std(axis=0), 1e-9)
         if (deltas > jump_sigma * sigma).any(axis=1).mean() > jump_ratio_max:
             jump_eps.append(idx)
 
     findings: list[str] = []
-    if frozen_eps:
+    if frozen_best:
         findings.append(
-            f"frozen runs in {len(frozen_eps)} episode(s) "
-            f"(worst: ep{max(frozen_eps, key=lambda e: frozen_best[e])}, "
+            f"frozen runs in {len(frozen_best)} episode(s) "
+            f"(worst: ep{max(frozen_best, key=frozen_best.__getitem__)}, "
             f"{max(frozen_best.values())} identical actions)"
         )
     if clipped_eps:
@@ -650,7 +575,7 @@ def check_action_quality(snap: DatasetSnapshot, cfg: dict | None = None) -> Chec
     if jump_eps:
         findings.append(f"sudden jumps beyond {jump_sigma} sigma in {len(jump_eps)} episode(s)")
     if findings:
-        episodes = sorted(set(frozen_eps) | set(clipped_eps) | set(jump_eps))
+        episodes = sorted(set(frozen_best) | set(clipped_eps) | set(jump_eps))
         return _warn(
             "action_quality",
             "; ".join(findings),
@@ -709,12 +634,7 @@ def _stream_duration_s(
 
 
 def _rotation_degrees(stream: "av.VideoStream") -> float | None:
-    """Display rotation from side data / legacy metadata; None when upright.
-
-    MP4 writers store a displaymatrix; older files used a plain 'rotate'
-    tag. Both are honored — players apply them, most training loaders
-    don't, so a rotated file silently trains on sideways frames.
-    """
+    """Read display rotation from side data or legacy metadata, if present."""
     side = getattr(stream, "side_data", None) or {}
     matrix = side.get("displaymatrix")
     if matrix is not None:
@@ -744,11 +664,7 @@ def _interlaced(stream: "av.VideoStream") -> bool | None:
 
 
 def _duration_gap_ratio(frames: int, fps: float | None, duration_s: float | None) -> float | None:
-    """|decoded-length - header-duration| / header-duration, None when unknown.
-
-    frames/fps estimates what the file should decode to; a header claiming
-    much more means the recording was cut off before it finalised.
-    """
+    """Relative error between frame-count duration and the container header."""
     if not frames or fps is None or fps <= 0 or duration_s is None or duration_s <= 0:
         return None
     return abs(frames / fps - duration_s) / duration_s
@@ -821,25 +737,30 @@ def _check_video_files(
 ) -> CheckResult:
     if not (snap.root / "videos").is_dir():
         return _fail("video_files", "videos/ missing for declared video streams")
-    version = (snap.info or {}).get("codebase_version")
-    episodes = snap.episodes or ()
+    v3 = snap.v3
     missing: set[str] = set()
     expected: dict[Path, str] = {}
     scanned = _VideoDirectoryScan()
-    for ep in episodes:
+    referenced: dict[str, set[tuple[int, int]]] = {key: set() for key in keys}
+    spans: dict[tuple[str, int, int], list[tuple[float, float]]] = {}
+    problems: list[str] = []
+    for ep in snap.episodes or ():
         for key in keys:
-            if version == "v3.0":
-                c = ep.get(f"videos/{key}/chunk_index")
-                f = ep.get(f"videos/{key}/file_index")
-                if not isinstance(c, int) or not isinstance(f, int):
-                    missing.add(f"{key}: unresolved shard pointer")
-                    continue
-                path = _v3_video_path(snap.root, key, c, f)
-            else:
-                # v2.x official template: videos/chunk-XXX/{video_key}/episode_XXXXXX.mp4
-                # (the chunk wraps the key — verified against lerobot/pusht@v2.1)
-                path = _v2_video_path(snap.root, key, ep.get("episode_index", -1))
+            path = _episode_video(snap, key, ep)
+            if path is None:
+                missing.add(f"{key}: unresolved shard pointer")
+                continue
             expected[path] = key
+            if v3:
+                c, f = ep[f"videos/{key}/chunk_index"], ep[f"videos/{key}/file_index"]
+                referenced[key].add((c, f))
+                if span := _video_span(ep, key):
+                    spans.setdefault((key, c, f), []).append(span)
+                else:
+                    problems.append(
+                        f"{key} ep {ep.get('episode_index')}: invalid video timestamps "
+                        "(expected finite 0 <= from_timestamp < to_timestamp)"
+                    )
     for checked, (path, key) in enumerate(expected.items(), 1):
         if not scanned.is_file(path):
             missing.add(f"{key}: {path.relative_to(snap.root)}")
@@ -849,31 +770,9 @@ def _check_video_files(
         return _fail(
             "video_files", f"{len(missing)} video file(s) missing", missing=sorted(missing)[:10]
         )
-    if version == "v3.0":
-        # the other half of pointer self-consistency, video side: orphan
-        # shards (on disk, never referenced) and timestamp overlap on the
-        # same shard. Overlap means one video span claims to belong to two
-        # episodes — never legal. A gap inside a shard is only a warning:
-        # deletions legally leave unreferenced spans inside a shared file.
+    if v3:
+        # Gaps can be deleted episodes. Overlapping ownership is always invalid.
         orphans: dict[str, list[str]] = {}
-        referenced: dict[str, set[tuple[int, int]]] = {key: set() for key in keys}
-        spans: dict[tuple[str, int, int], list[tuple[float, float]]] = {}
-        problems: list[str] = []
-        for ep in episodes:
-            for key in keys:
-                c = ep.get(f"videos/{key}/chunk_index")
-                f = ep.get(f"videos/{key}/file_index")
-                if not isinstance(c, int) or not isinstance(f, int):
-                    continue
-                referenced[key].add((c, f))
-                span = _video_span(ep, key)
-                if span is None:
-                    problems.append(
-                        f"{key} ep {ep.get('episode_index')}: invalid video timestamps "
-                        "(expected finite 0 <= from_timestamp < to_timestamp)"
-                    )
-                else:
-                    spans.setdefault((key, c, f), []).append(span)
         for key in keys:
             vdir = snap.root / "videos" / key
             for chunk in sorted(scanned.entries(vdir)):
@@ -923,71 +822,75 @@ def _check_video_files(
     return _ok("video_files", f"{len(keys)} stream(s)")
 
 
-def _video_probe_jobs(
-    snap: DatasetSnapshot, keys: list[str]
-) -> list[tuple[str, str, Path, int, list[dict]]]:
-    """(key, label, path, expected_frames, v3_episodes) for each present video file.
+def _episode_video(snap: DatasetSnapshot, key: str, ep: dict) -> Path | None:
+    if not snap.v3:
+        return _v2_video_path(snap.root, key, ep.get("episode_index", -1))
+    c, f = ep.get(f"videos/{key}/chunk_index"), ep.get(f"videos/{key}/file_index")
+    return (
+        _v3_video_path(snap.root, key, c, f) if isinstance(c, int) and isinstance(f, int) else None
+    )
 
-    Shared by the stream probe and the head/tail decode: v3 episodes share
-    shards, so expected frames are summed per shard; v2 cuts one file per
-    episode. Missing files are skipped — video_files already reports them.
-    """
-    version = (snap.info or {}).get("codebase_version")
-    jobs: list[tuple[str, str, Path, int, list[dict]]] = []
-    if snap.episodes is None:
-        return jobs
-    scanned = _VideoDirectoryScan()
+
+def _videos(
+    snap: DatasetSnapshot, keys: list[str], ids: set[int] | None = None
+) -> dict[tuple[str, Path], list[dict]]:
+    groups: dict[tuple[str, Path], list[dict]] = {}
     for key in keys:
-        if version == "v3.0":
-            shards: dict[tuple[int, int], list[dict]] = {}
-            for ep in snap.episodes:
-                c, f = ep.get(f"videos/{key}/chunk_index"), ep.get(f"videos/{key}/file_index")
-                if isinstance(c, int) and isinstance(f, int):
-                    shards.setdefault((c, f), []).append(ep)
-            for (c, f), episodes in shards.items():
-                path = _v3_video_path(snap.root, key, c, f)
-                if not scanned.is_file(path):
-                    continue
-                expected = sum(ep.get("length", 0) for ep in episodes)
-                jobs.append((key, path.name, path, expected, episodes))
-        else:
-            for ep in snap.episodes:
-                idx = ep.get("episode_index", -1)
-                path = _v2_video_path(snap.root, key, idx)
-                if not scanned.is_file(path):
-                    continue
-                jobs.append((key, f"ep {idx}", path, ep.get("length", 0), []))
-    return jobs
+        for ep in snap.episodes or ():
+            if ids is not None and ep.get("episode_index") not in ids:
+                continue
+            if (path := _episode_video(snap, key, ep)) is not None:
+                groups.setdefault((key, path), []).append(ep)
+    scan = _VideoDirectoryScan()
+    return {k: group for k, group in groups.items() if scan.is_file(k[1])}
+
+
+def _video_inputs(snap: DatasetSnapshot, name: str) -> list[str] | CheckResult:
+    if snap.metadata_only:
+        return _skip(name, "metadata-only run (use --full)")
+    try:
+        if not (snap.root / "videos").is_dir():
+            return _skip(name, "videos/ not on disk")
+    except OSError as exc:
+        return _video_storage_failure(name, exc)
+    if name == "video_content" and snap.info is None:
+        return _skip(name, "info.json unreadable")
+    if name != "video_content" and not snap.readable:
+        return _skip(name, "info.json or episode metadata unreadable")
+    if not (keys := _video_keys(snap.info or {})):
+        return _ok(name, "no video streams declared")
+    try:
+        import av  # noqa: F401
+    except ImportError:
+        return _skip(name, "PyAV not installed (pip install av)")
+    return keys
+
+
+def _probes[T](
+    snap: DatasetSnapshot, keys: list[str], probe: Callable[[Path], T]
+) -> Iterable[tuple[str, str, Path, list[dict], T | Exception]]:
+    from concurrent.futures import ThreadPoolExecutor
+
+    groups = _videos(snap, keys)
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        results = pool.map(partial(_safe_probe, probe), (path for _, path in groups))
+        for ((key, path), episodes), result in zip(groups.items(), results, strict=True):
+            label = path.name if snap.v3 else f"ep {episodes[0].get('episode_index', -1)}"
+            yield key, label, path, episodes, result
 
 
 def check_video_streams(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
-    if snap.metadata_only:
-        return _skip("video_streams", "metadata-only run (use --full)")
-    try:
-        if not (snap.root / "videos").is_dir():
-            return _skip("video_streams", "videos/ not on disk")
-    except OSError as exc:
-        return _video_storage_failure("video_streams", exc)
-    if snap.info is None or snap.episodes is None:
-        return _skip("video_streams", "info.json or episode metadata unreadable")
-    keys = _video_keys(snap.info)
-    if not keys:
-        return _ok("video_streams", "no video streams declared")
-    try:
-        import av
-    except ImportError:
-        return _skip("video_streams", "PyAV not installed (pip install av)")
-    tolerance = cfg.get("frame_tolerance", 1)
+    cfg = DEFAULTS["video_streams"] | (cfg or {})
+    keys = _video_inputs(snap, "video_streams")
+    if isinstance(keys, CheckResult):
+        return keys
+    import av
 
-    def _probe(
-        path: Path,
-    ) -> tuple[int, int, int, float | None, float | None, bool | None, float | None]:
-        # packet count == frame count only for CFR streams without B-frames;
-        # B-frame encodes may need decoded-frame counting (frame_tolerance
-        # absorbs the usual off-by-a-couple, not systematic differences).
-        # Container nb_frames metadata is trusted when present (MP4/H.264
-        # carries it): reading the header beats demuxing every packet.
+    assert snap.info is not None
+    tolerance = cfg["frame_tolerance"]
+
+    def _probe(path: Path) -> ProbeResult:
+        # Prefer the header. Packet counts can differ from frames for B-frame streams.
         with av.open(str(path)) as container:
             stream = container.streams.video[0]
             nb = int(getattr(stream, "frames", 0) or 0)
@@ -999,24 +902,18 @@ def check_video_streams(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
             rotation = _rotation_degrees(stream)
         return frames, w, h, fps, duration, interlaced, rotation
 
-    # collect probe jobs first, run them in parallel (av releases the GIL),
-    # then judge — video probing dominates wall time on video-heavy datasets
+    problems: list[str] = []
+    outside: list[dict] = []
     try:
-        jobs = _video_probe_jobs(snap, keys)
+        jobs = list(_probes(snap, keys, _probe))
     except OSError as exc:
         return _video_storage_failure("video_streams", exc)
-
-    problems: list[str] = []
-    out_of_range_episodes: set[int] = set()
-    outside: list[dict] = []
-    from concurrent.futures import ThreadPoolExecutor
-
-    workers = min(4, os.cpu_count() or 1)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        probed = list(pool.map(lambda j: _safe_probe(_probe, j[2]), jobs))
-    fps_rel_tol = cfg.get("fps_rel_tol", 0.05)
-    duration_tol = cfg.get("duration_tol", 0.02)
-    for (key, label, _path, expected, episodes), result in zip(jobs, probed, strict=True):
+    fps_rel_tol = cfg["fps_rel_tol"]
+    duration_tol = cfg["duration_tol"]
+    for key, label, _path, episodes, result in jobs:
+        expected = sum(ep.get("length", 0) for ep in episodes)
+        if not snap.v3:
+            episodes = []
         shape = snap.info["features"][key].get("shape", [])
         if isinstance(result, Exception):
             problems.append(f"{key}: {label} video undecodable")
@@ -1026,32 +923,31 @@ def check_video_streams(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
         if frames + tolerance < expected or (not episodes and frames - expected > tolerance):
             problems.append(f"{key} {label}: {frames} frames vs {expected} episode frames")
         timeline_end = duration if duration and duration > 0 else (frames / fps if fps else None)
-        if timeline_end is not None:
-            # LeRobot timestamps are relative to the beginning of the video file.
-            # Allow the configured number of missing boundary frames without
-            # treating a span starting at or beyond the end as decodable.
-            slack = (tolerance / fps if fps else 0.0) + 1e-6
-            for ep in episodes:
-                span = _video_span(ep, key)
-                if span is not None and (span[0] >= timeline_end or span[1] > timeline_end + slack):
-                    idx = ep.get("episode_index")
-                    problems.append(
-                        f"{key} {label} ep {idx}: "
-                        f"video span [{span[0]:g}, {span[1]:g})s outside "
-                        f"stream duration {timeline_end:g}s"
-                    )
-                    if type(idx) is int and idx >= 0:
-                        out_of_range_episodes.add(idx)
-                        outside.append(
-                            {
-                                "episode": idx,
-                                "camera": key,
-                                "video": str(_path.relative_to(snap.root)),
-                                "start_s": span[0],
-                                "end_s": span[1],
-                                "duration_s": timeline_end,
-                            }
-                        )
+        # End tolerance never excuses a segment starting beyond the stream.
+        slack = (tolerance / fps if fps else 0.0) + 1e-6
+        for ep in episodes:
+            span = _video_span(ep, key)
+            if span is None or timeline_end is None:
+                continue
+            a, b = span
+            if a < timeline_end and b <= timeline_end + slack:
+                continue
+            idx = ep.get("episode_index")
+            problems.append(
+                f"{key} {label} ep {idx}: video span [{a:g}, {b:g})s "
+                f"outside stream duration {timeline_end:g}s"
+            )
+            if type(idx) is int and idx >= 0:
+                outside.append(
+                    {
+                        "episode": idx,
+                        "camera": key,
+                        "video": str(_path.relative_to(snap.root)),
+                        "start_s": a,
+                        "end_s": b,
+                        "duration_s": timeline_end,
+                    }
+                )
         if len(shape) >= 2 and (h, w) != (shape[0], shape[1]):
             problems.append(f"{key} {label}: {w}x{h} vs declared {shape[1]}x{shape[0]}")
         # declared fps (info.json features) vs container fps: a silent unit
@@ -1078,14 +974,14 @@ def check_video_streams(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
     if problems:
         details: dict[str, Any] = {"problems": problems[:10]}
         # A container-wide error alone cannot identify which episodes to remove.
-        if out_of_range_episodes:
-            details["episodes"] = sorted(out_of_range_episodes)
+        if outside:
+            details["episodes"] = sorted({item["episode"] for item in outside})
             details["outside_video"] = outside
         return _fail("video_streams", f"{len(problems)} stream problem(s)", **details)
     return _ok("video_streams", f"{len(keys)} stream(s) probed")
 
 
-def _safe_probe(probe: "Callable[[Path], T]", path: Path) -> "T | Exception":
+def _safe_probe[T](probe: Callable[[Path], T], path: Path) -> T | Exception:
     try:
         return probe(path)
     except Exception as e:  # undecodable container must fail the check, not the run
@@ -1095,11 +991,7 @@ def _safe_probe(probe: "Callable[[Path], T]", path: Path) -> "T | Exception":
 def _decode_edge_frames(
     path: Path, head: int, tail: int, fps_hint: float | None
 ) -> tuple[list[bool], list[bool]]:
-    """Per-frame 'is black' flags for the first/last frames of one file.
-
-    Seeking can land a whole keyframe interval early. Decode through EOF
-    and keep a rolling tail so the last window actually ends on the last frame.
-    """
+    """Return black-frame flags for the head and tail of a video."""
     from collections import deque
     from itertools import islice
 
@@ -1138,59 +1030,29 @@ def _decode_edge_frames(
 
 
 def check_video_black(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    """Black openings/closings: lens cap left on, camera that never started.
-
-    Decodes only the first/last few frames of each video file — the edge
-    failures that frame counts and metadata cannot see. A mid-file black
-    span is out of scope (needs a full decode); this check is the cheap
-    80% of that value.
-    """
-    cfg = cfg or {}
-    if snap.metadata_only:
-        return _skip("video_black", "metadata-only run (use --full)")
-    try:
-        if not (snap.root / "videos").is_dir():
-            return _skip("video_black", "videos/ not on disk")
-    except OSError as exc:
-        return _video_storage_failure("video_black", exc)
-    if snap.info is None or snap.episodes is None:
-        return _skip("video_black", "info.json or episode metadata unreadable")
-    keys = _video_keys(snap.info)
-    if not keys:
-        return _ok("video_black", "no video streams declared")
-    try:
-        import av  # noqa: F401 — capability probe, same gate as video_streams
-    except ImportError:
-        return _skip("video_black", "PyAV not installed (pip install av)")
-
-    head = int(cfg.get("head_frames", 24))
-    tail = int(cfg.get("tail_frames", 24))
-    dark_share = float(cfg.get("dark_share", 0.9))
-    try:
-        jobs = _video_probe_jobs(snap, keys)
-    except OSError as exc:
-        return _video_storage_failure("video_black", exc)
+    """Decode only opening and closing frames to detect black edges."""
+    cfg = DEFAULTS["video_black"] | (cfg or {})
+    keys = _video_inputs(snap, "video_black")
+    if isinstance(keys, CheckResult):
+        return keys
+    head = int(cfg["head_frames"])
+    tail = int(cfg["tail_frames"])
+    dark_share = float(cfg["dark_share"])
     problems: list[str] = []
-    from concurrent.futures import ThreadPoolExecutor
-
-    def probe_edges(path: Path) -> tuple[list[bool], list[bool]] | Exception:
-        return _safe_probe(lambda p: _decode_edge_frames(p, head, tail, None), path)
-
-    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
-        results = pool.map(probe_edges, (job[2] for job in jobs))
-    for (key, label, *_), result in zip(jobs, results, strict=True):
-        if isinstance(result, Exception):
-            problems.append(f"{key}: {label} undecodable")
-            continue
-        head_flags, tail_flags = result
-        if head_flags and (sum(head_flags) / len(head_flags)) >= dark_share:
-            problems.append(
-                f"{key} {label}: black opening ({sum(head_flags)}/{len(head_flags)} frames)"
-            )
-        if tail_flags and (sum(tail_flags) / len(tail_flags)) >= dark_share:
-            problems.append(
-                f"{key} {label}: black closing ({sum(tail_flags)}/{len(tail_flags)} frames)"
-            )
+    try:
+        for key, label, _, _, result in _probes(
+            snap, keys, lambda p: _decode_edge_frames(p, head, tail, None)
+        ):
+            if isinstance(result, Exception):
+                problems.append(f"{key}: {label} undecodable")
+                continue
+            for side, flags in zip(("opening", "closing"), result, strict=True):
+                if flags and sum(flags) / len(flags) >= dark_share:
+                    problems.append(
+                        f"{key} {label}: black {side} ({sum(flags)}/{len(flags)} frames)"
+                    )
+    except OSError as exc:
+        return _video_storage_failure("video_black", exc)
     if problems:
         return _fail(
             "video_black", f"{len(problems)} black-edge problem(s)", problems=problems[:10]
@@ -1205,12 +1067,7 @@ def _decode_content_measures(
     flicker: bool = False,
     intervals: list[tuple[float, float]] | None = None,
 ) -> dict | None:
-    """Full or sampled decode: per-frame brightness/dark share/MAD/repeat flags,
-    Laplacian variance every BLUR_EVERY frames, timestamps.
-
-    Mirrors rdq's decode_pass, minus optical flow / phash (camera-swap and
-    duplicate curation are out of scope for an acceptance gate).
-    """
+    """Measure brightness, repeats, sharpness and optional flicker on selected frames."""
     import av
 
     try:
@@ -1306,22 +1163,11 @@ def _measure_window(
 def _measure_frames(
     frames: Iterable[tuple[int, Any, float]], gray_width: int, flicker: bool
 ) -> dict:
-    out: dict = {
-        "t": [],
-        "mean": [],
-        "std": [],
-        "dark": [],
-        "mad": [],
-        "ident": [],
-        "exact": [],
-        "lap_t": [],
-        "lap": [],
-        "lap99": [],
-    }
+    fields = ["t", "mean", "std", "dark", "mad", "ident", "exact", "lap_t", "lap", "lap99"]
     if flicker:
-        out.update(flicker_t=[], flicker_luma=[])
-    prev16: np.ndarray | None = None
-    prev_id: np.ndarray | None = None
+        fields.extend(("flicker_t", "flicker_luma"))
+    out: dict[str, list] = {field: [] for field in fields}
+    previous: np.ndarray | None = None
     for i, fr, t in frames:
         pts = fr.time
         aw = max(16, min(gray_width, fr.width - fr.width % 2))
@@ -1335,17 +1181,15 @@ def _measure_frames(
         out["mean"].append(float(g.mean()))
         out["std"].append(float(g.std()))
         out["dark"].append(float((g < BLACK_DARK_LEVEL).mean()))
-        if prev16 is not None:
-            out["mad"].append(float(np.abs(g16 - prev16).mean() / 255))
-        else:
-            out["mad"].append(float("nan"))
-        if prev_id is not None and prev_id.shape == g.shape:
-            dif = np.abs(g16 - prev_id)
-            out["ident"].append(bool(np.count_nonzero(dif > 2) <= 0.0005 * g.size))
-            out["exact"].append(bool(not dif.any()))
-        else:
-            out["ident"].append(False)
-            out["exact"].append(False)
+        diff = (
+            np.abs(g16 - previous) if previous is not None and previous.shape == g.shape else None
+        )
+        out["mad"].append(float(diff.mean() / 255) if diff is not None else float("nan"))
+        out["ident"].append(
+            diff is not None and bool(np.count_nonzero(diff > 2) <= 0.0005 * g.size)
+        )
+        out["exact"].append(diff is not None and not diff.any())
+        previous = g16
         if i % BLUR_EVERY == 0:
             f = g.astype(np.float32)
             lap = (
@@ -1354,33 +1198,24 @@ def _measure_frames(
             core = lap[1:-1, 1:-1]
             out["lap_t"].append(t)
             out["lap"].append(float(core.var()))
-            # p99 of |Laplacian|: an in-focus frame keeps sharp edges even when
-            # the scene is mostly flat (close-up against a plain surface), so
-            # p99 stays ≥~75; a defocused lens has NO edge anywhere and p99
-            # collapses to the sensor-noise floor (~10 on our 64-px grayscale)
+            # Even mostly flat scenes retain some sharp edges when in focus.
             out["lap99"].append(float(np.percentile(np.abs(core), 99)))
-        prev16, prev_id = g16, g
     return out
 
 
 def _true_runs(t: "np.ndarray", flags: "np.ndarray", min_len: float) -> list[tuple[float, float]]:
     """[(start, end)] for consecutive-True stretches lasting ≥ min_len seconds."""
-    spans: list[tuple[float, float]] = []
-    start = None
-    for i, flag in enumerate(flags):
-        if flag and start is None:
-            start = i
-        elif not flag and start is not None:
-            if t[i - 1] - t[start] >= min_len:
-                spans.append((float(t[start]), float(t[i])))
-            start = None
-    if start is not None and t[len(flags) - 1] - t[start] >= min_len:
-        spans.append((float(t[start]), float(t[len(flags) - 1])))
-    return spans
+    # Duration is measured between observed frames. Include the next boundary if present.
+    return [
+        (float(t[a]), float(t[min(b, len(flags) - 1)]))
+        for a, b in _runs(flags)
+        if t[b - 1] - t[a] >= min_len
+    ]
 
 
 def _content_problems(measures: dict, cfg: dict, *, spans: list[dict] | None = None) -> list[str]:
     """Content-level problems in one decoded segment (seconds + reason)."""
+    cfg = DEFAULTS["video_content"] | cfg
     t = np.asarray(measures["t"], dtype=float)
     if len(t) < 2:
         return []
@@ -1404,8 +1239,8 @@ def _content_problems(measures: dict, cfg: dict, *, spans: list[dict] | None = N
     # collection-side (post-reset hold, post-success tail; a real DexJoCo
     # case keeps ~2 s after success on every episode) and nearly lossless to
     # trim, a mid-episode stall is a content fault or a stopped robot.
-    edge = float(cfg.get("frozen_edge_s", 2.0))
-    for a, b in _true_runs(t, ident, float(cfg.get("frozen_min_s", 1.0))):
+    edge = float(cfg["frozen_edge_s"])
+    for a, b in _true_runs(t, ident, float(cfg["frozen_min_s"])):
         m = (t >= a) & (t < b)
         if m.any() and float(exact[m].mean()) >= 0.25:
             d_start, d_end = a, dur - b
@@ -1420,13 +1255,8 @@ def _content_problems(measures: dict, cfg: dict, *, spans: list[dict] | None = N
                 b,
                 f"frozen[{pos}] {b - a:.1f}s from {a:.1f}s (repeated frames)",
             )
-    # black spans away from the file edges (edges are video_black's job).
-    # A real recorder failure cuts from a normally lit scene to black; a wrist
-    # camera dimming into black has already gone dark for a second before
-    # (an object moving right up against the lens). Only report when the
-    # scene was still lit just before the black onset (real ep 247 case:
-    # mean 15-28 for a second before going dark — occlusion, not a fault).
-    onset = float(cfg.get("black_onset", 40.0))
+    # Gradual dimming often indicates wrist-camera occlusion. Require a lit onset.
+    onset = float(cfg["black_onset"])
     for a, b in _true_runs(t, dark, 0.5):
         if not (a > 0.5 and b < dur - 0.5):
             continue
@@ -1438,24 +1268,15 @@ def _content_problems(measures: dict, cfg: dict, *, spans: list[dict] | None = N
     lit = mean[~dark]
     norm = float(np.median(lit)) if len(lit) else 0.0
     cover = (std < 8.0) & (mean < 0.7 * norm) & ~dark if norm else np.zeros(len(t), bool)
-    for a, b in _true_runs(t, cover, float(cfg.get("flat_min_s", 1.0))):
+    for a, b in _true_runs(t, cover, float(cfg["flat_min_s"])):
         record("covered", a, b, f"covered {b - a:.1f}s from {a:.1f}s (flat and dark: lens blocked)")
     over = (mean > 245.0) & (std < 10.0)
     for a, b in _true_runs(t, over, 1.0):
         record("overexposed", a, b, f"overexposed {b - a:.1f}s from {a:.1f}s (washed out)")
-    # blur: p99 of |Laplacian| collapses only when no edge is sharp anywhere.
-    # Variance cannot separate defocus from a legitimately flat close-up (a
-    # wrist camera against a plain surface sits at 5-15, the same range as
-    # sensor noise), but those frames still carry sharp object contours —
-    # measured p99 was 76-128 for normal cameras on a real 1.4 GB dataset vs
-    # 8-10 for a defocused lens. The 40 floor sits 4-8x from both sides.
-    # Judged over the WHOLE segment: a working camera sees something sharp at
-    # some point (reaching in, turning); only a broken/dirty lens is flat for
-    # the entire recording. Per-span detection drowned in false positives on
-    # a real wrist camera (33 hits per 100 episodes, all legit close-ups).
+    # Sharp edges can survive a flat close-up. Require persistent loss across the segment.
     lap99 = np.asarray(measures.get("lap99") or [], dtype=float)
-    floor = float(cfg.get("blur_p99", 40.0))
-    cover_frac = float(cfg.get("blur_cover", 0.95))
+    floor = float(cfg["blur_p99"])
+    cover_frac = float(cfg["blur_cover"])
     if len(lap99):
         soft_frac = float((lap99 < floor).mean())
         if soft_frac >= cover_frac:
@@ -1468,44 +1289,22 @@ def _content_problems(measures: dict, cfg: dict, *, spans: list[dict] | None = N
     return problems
 
 
-def _video_segments(
-    snap: DatasetSnapshot, keys: list[str], ep_indices: set[int] | None = None
-) -> list[tuple[str, str, int, Path, float | None, float | None]]:
-    """(key, label, episode, path, start_s, end_s) — v2 one file per episode, v3
-    episodes cut from shared shards by their metadata timestamps.
+def _segment(m: dict, start: float, stop: float) -> dict:
+    """Slice before NumPy conversion to avoid a full-shard copy per episode."""
 
-    ep_indices limits scanning to the sampled episodes (--max-episodes):
-    decode-heavy work must follow the sample, unlike metadata checks which
-    read the full episode list for free.
-    """
-    version = (snap.info or {}).get("codebase_version")
-    out: list[tuple[str, str, int, Path, float | None, float | None]] = []
-    if snap.episodes is None:
-        return out
-    scanned = _VideoDirectoryScan()
-    for key in keys:
-        if version == "v3.0":
-            for ep in snap.episodes:
-                idx = ep.get("episode_index")
-                if not isinstance(idx, int) or (ep_indices is not None and idx not in ep_indices):
-                    continue
-                c = ep.get(f"videos/{key}/chunk_index")
-                f = ep.get(f"videos/{key}/file_index")
-                if not isinstance(c, int) or not isinstance(f, int):
-                    continue
-                path = _v3_video_path(snap.root, key, c, f)
-                if scanned.is_file(path):
-                    start, end = _video_span(ep, key) or (None, None)
-                    out.append((key, f"{path.name} ep {idx}", idx, path, start, end))
-        else:
-            for ep in snap.episodes:
-                if ep_indices is not None and ep.get("episode_index") not in ep_indices:
-                    continue
-                idx = ep.get("episode_index", -1)
-                path = _v2_video_path(snap.root, key, idx)
-                if scanned.is_file(path):
-                    out.append((key, f"ep {idx}", idx, path, None, None))
-    return out
+    def window(times: list[float]) -> slice:
+        return slice(bisect_left(times, start - 1e-6), bisect_left(times, stop - 1e-6))
+
+    frames = window(m["t"])
+    if frames.start >= frames.stop:
+        return {}
+    seg = {k: m[k][frames] for k in ("mean", "std", "dark", "ident", "exact")}
+    seg["t"] = [t - start for t in m["t"][frames]]
+    seg["lap99"] = m["lap99"][window(m["lap_t"])]
+    if "flicker_luma" in m:
+        seg["flicker_t"] = [t - start for t in m["flicker_t"][frames]]
+        seg["flicker_luma"] = m["flicker_luma"][frames]
+    return seg
 
 
 def check_video_content(
@@ -1515,165 +1314,104 @@ def check_video_content(
     cache_dir: Path | None = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> CheckResult:
-    """Scan decoded video for content defects and optional flicker warnings.
-
-    Disabled by default because this check decodes every frame it scans.
-    """
-    if snap.metadata_only:
-        return _skip("video_content", "metadata-only run (use --full)")
-    if not cfg:
+    """Opt-in content screening of decoded frames, with optional flicker detection."""
+    if not cfg and not snap.metadata_only:
         return _skip("video_content", "full-decode check; enable via a profile entry")
-    try:
-        if not (snap.root / "videos").is_dir():
-            return _skip("video_content", "videos/ not on disk")
-    except OSError as exc:
-        return _video_storage_failure("video_content", exc)
-    if snap.info is None:
-        return _skip("video_content", "info.json unreadable")
-    keys = _video_keys(snap.info)
-    if not keys:
-        return _ok("video_content", "no video streams declared")
-    try:
-        import av
-    except ImportError:
-        return _skip("video_content", "PyAV not installed (pip install av)")
-
-    # decode-heavy work follows the --max-episodes sample; the absolute
-    # blur floor makes per-camera baselines unnecessary (see _content_problems)
+    keys = _video_inputs(snap, "video_content")
+    if isinstance(keys, CheckResult):
+        return keys
+    cfg = DEFAULTS["video_content"] | (cfg or {})
     ep_indices = (
         snap.sampled_ids
         if snap.sampled_ids is not None
         else (set(snap.frames) if snap.frames else None)
     )
     try:
-        segs = _video_segments(snap, keys, ep_indices)
+        groups = _videos(snap, keys, ep_indices)
     except OSError as exc:
         return _video_storage_failure("video_content", exc)
-    if not segs:
+    if not groups:
         return _skip("video_content", "no present video segments to decode")
     if cache_dir is not None:
         from tailor.video_cache import cached_measures, validate_directory
 
         validate_directory(cache_dir, snap.root)
-    scan_flicker = cfg.get("flicker_enabled", False)
-    # Group only the segment descriptors. Release pixel measurements after
-    # the final episode in a shard instead of retaining every video in RAM.
-    segs.sort(key=lambda segment: segment[3])
-    decode_windows: dict[Path, list[tuple[float, float]]] = {}
-    if snap.sampled_ids is not None:
-        for _, _, _, file, start, end in segs:
-            if start is not None and end is not None:
-                decode_windows.setdefault(file, []).append((start, end))
-    current: Path | None = None
-    m: dict | Exception | None = None
+    scan_flicker = cfg["flicker_enabled"]
+    n_segments = sum(map(len, groups.values()))
     problems: list[str] = []
     issues: list[dict] = []
     flicker_hits: list[dict[str, Any]] = []
-    ignored_positions = set(cfg.get("frozen_ignore", []))
+    ignored_positions = set(cfg["frozen_ignore"])
     frozen_counts = {"prefix": 0, "suffix": 0, "mid": 0}
     ignored = 0
     flicker_scanned = 0
-    is_v3 = snap.info.get("codebase_version") == "v3.0"
-    for key, label, idx, path, a, b in segs:
-        location = {
-            "camera": key,
-            "episode": idx,
-            "video": str(path.relative_to(snap.root)),
-            "video_offset_s": a or 0.0,
-        }
-        if path != current:
-            current = path
-            intervals = decode_windows.get(path)
-            decode = partial(_decode_content_measures, flicker=scan_flicker, intervals=intervals)
-            if cache_dir is None:
-                m = _safe_probe(decode, path)
-            else:
-                variant = (
-                    av.__version__,
-                    av.library_versions,
-                    np.__version__,
-                    BLUR_EVERY,
-                    BLACK_DARK_LEVEL,
-                    scan_flicker,
-                    intervals,
-                )
-                m = _safe_probe(
-                    partial(
-                        cached_measures,
-                        directory=cache_dir,
-                        variant=variant,
-                        decode=decode,
-                        progress=on_progress,
-                    ),
-                    path,
-                )
-            if isinstance(m, dict) and any(b1 < a1 for a1, b1 in pairwise(m["t"])):
-                m = ValueError("nonmonotonic presentation timestamps")
-        if m is None or isinstance(m, Exception) or not m["t"]:
-            issues.append({**location, "kind": "undecodable", "message": "undecodable"})
-            problems.append(f"{key}: {label} undecodable")
-            continue
-        if is_v3:
-            if a is None or b is None:
-                issues.append(
-                    {**location, "kind": "timestamps", "message": "invalid video timestamps"}
-                )
-                problems.append(f"{key} {label}: invalid video timestamps")
-                continue
-            # Slice the original lists before conversion. Rebuilding full
-            # arrays per episode makes shared-shard processing quadratic.
-            start, stop = bisect_left(m["t"], a - 1e-6), bisect_left(m["t"], b - 1e-6)
-            if start >= stop:
-                issues.append(
-                    {
-                        **location,
-                        "kind": "empty",
-                        "message": f"no decoded frames in [{a:g}, {b:g})s",
-                    }
-                )
-                problems.append(f"{key} {label}: no decoded frames in [{a:g}, {b:g})s")
-                continue
-            frames = slice(start, stop)
-            lap = slice(bisect_left(m["lap_t"], a - 1e-6), bisect_left(m["lap_t"], b - 1e-6))
-            seg = {k: m[k][frames] for k in ("mean", "std", "dark", "mad", "ident", "exact")}
-            seg["t"] = [t - a for t in m["t"][frames]]
-            seg["lap99"] = m["lap99"][lap]
-            if scan_flicker:
-                seg["flicker_t"] = [t - a for t in m["flicker_t"][frames]]
-                seg["flicker_luma"] = m["flicker_luma"][frames]
-        else:
-            seg = m
-        defects: list[dict] = []
-        _content_problems(seg, cfg, spans=defects)
-        for defect in defects:
-            kind = defect["kind"]
-            if kind.startswith("frozen["):
-                pos = kind[7:-1]
-                frozen_counts[pos] += 1
-                if pos in ignored_positions:
-                    ignored += 1
-                    continue
-            problems.append(f"{key} {label}: {defect['message']}")
-            issues.append({**location, **defect})
-        if scan_flicker:
-            spans, windows = detect_flicker(
-                np.asarray(seg["flicker_t"]),
-                np.asarray(seg["flicker_luma"]),
-                min_hz=cfg.get("flicker_min_hz", 3.0),
-                min_rms=cfg.get("flicker_min_rms", 4.0),
-                window_s=cfg.get("flicker_window_s", 2.0),
+    for (key, path), episodes in sorted(groups.items(), key=lambda item: item[0][1]):
+        spans_by_episode = [_video_span(ep, key) if snap.v3 else None for ep in episodes]
+        intervals = [iv for iv in spans_by_episode if iv] if snap.sampled_ids is not None else None
+        decode = partial(
+            _decode_content_measures, flicker=scan_flicker, intervals=intervals or None
+        )
+        if cache_dir is not None:
+            variant = (BLUR_EVERY, BLACK_DARK_LEVEL, scan_flicker, intervals or None)
+            decode = partial(
+                cached_measures,
+                directory=cache_dir,
+                variant=variant,
+                decode=decode,
+                progress=on_progress,
             )
-            flicker_scanned += bool(windows)
-            for span in spans:
-                flicker_hits.append(
-                    {
-                        **location,
-                        "start_s": round(span.start_s, 3),
-                        "end_s": round(span.end_s, 3),
-                        "frequency_hz": round(span.frequency_hz, 2),
-                        "brightness_rms": round(span.brightness_rms, 2),
-                    }
+        m = _safe_probe(decode, path)
+        if isinstance(m, dict) and any(b1 < a1 for a1, b1 in pairwise(m["t"])):
+            m = ValueError("nonmonotonic presentation timestamps")
+        for ep, interval in zip(episodes, spans_by_episode, strict=True):
+            idx = ep.get("episode_index", -1)
+            label = f"{path.name} ep {idx}" if snap.v3 else f"ep {idx}"
+            a, b = interval or (None, None)
+            location = {
+                "camera": key,
+                "episode": idx,
+                "video": str(path.relative_to(snap.root)),
+                "video_offset_s": a or 0.0,
+            }
+            if not isinstance(m, dict) or not m["t"]:
+                issues.append({**location, "kind": "undecodable", "message": "undecodable"})
+                problems.append(f"{key}: {label} undecodable")
+                continue
+            seg = m
+            if interval is not None:
+                seg = _segment(m, *interval)
+            if snap.v3 and (interval is None or not seg):
+                kind = "timestamps" if interval is None else "empty"
+                reason = (
+                    "invalid video timestamps"
+                    if interval is None
+                    else f"no decoded frames in [{a:g}, {b:g})s"
                 )
+                issues.append({**location, "kind": kind, "message": reason})
+                problems.append(f"{key} {label}: {reason}")
+                continue
+            defects: list[dict] = []
+            _content_problems(seg, cfg, spans=defects)
+            for defect in defects:
+                kind = defect["kind"]
+                if kind.startswith("frozen["):
+                    pos = kind[7:-1]
+                    frozen_counts[pos] += 1
+                    if pos in ignored_positions:
+                        ignored += 1
+                        continue
+                problems.append(f"{key} {label}: {defect['message']}")
+                issues.append({**location, **defect})
+            if scan_flicker:
+                spans, windows = detect_flicker(
+                    np.asarray(seg["flicker_t"]),
+                    np.asarray(seg["flicker_luma"]),
+                    min_hz=cfg["flicker_min_hz"],
+                    min_rms=cfg["flicker_min_rms"],
+                    window_s=cfg["flicker_window_s"],
+                )
+                flicker_scanned += bool(windows)
+                flicker_hits.extend(location | span.as_dict() for span in spans)
     details: dict[str, Any] = {"frozen_by_position": frozen_counts, "issues": issues}
     if ignored:
         details["frozen_ignored"] = ignored
@@ -1682,48 +1420,34 @@ def check_video_content(
             flicker=flicker_hits,
             flicker_count=len(flicker_hits),
             flicker_segments_scanned=flicker_scanned,
-            flicker_segments_unassessed=len(segs) - flicker_scanned,
+            flicker_segments_unassessed=n_segments - flicker_scanned,
         )
     if problems:
-        return _fail(
-            "video_content",
-            f"{len(problems)} content problem(s)",
-            problems=problems[:10],
-            **details,
-        )
+        msg = f"{len(problems)} content problem(s)"
+        return _fail("video_content", msg, problems=problems[:10], **details)
     if flicker_hits:
         first = flicker_hits[0]
-        return _warn(
-            "video_content",
+        msg = (
             f"{len(flicker_hits)} suspected flicker span(s); "
             f"{first['camera']} ep {first['episode']} "
-            f"{first['start_s']:.2f}-{first['end_s']:.2f}s ({first['frequency_hz']:.2f} Hz)",
-            **details,
+            f"{first['start_s']:.2f}-{first['end_s']:.2f}s ({first['frequency_hz']:.2f} Hz)"
         )
+        return _warn("video_content", msg, **details)
+    msg = f"{n_segments} segment(s) scanned"
     if scan_flicker and not flicker_scanned:
-        return _ok(
-            "video_content",
-            "other content checks passed; flicker unassessed (no usable sampling window)",
-            **details,
-        )
-    if frozen_counts != {"prefix": 0, "suffix": 0, "mid": 0}:
-        return _ok(
-            "video_content",
-            f"{len(segs)} segment(s) scanned; {ignored} edge stall(s) ignored per profile",
-            **details,
-        )
-    return _ok(
-        "video_content",
-        f"{len(segs)} segment(s) scanned, content clean",
-        **details,
-    )
+        msg = "other content checks passed; flicker unassessed (no usable sampling window)"
+    elif ignored:
+        msg += f"; {ignored} edge stall(s) ignored per profile"
+    else:
+        msg += ", content clean"
+    return _ok("video_content", msg, **details)
 
 
 def check_zero_variance(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
+    cfg = DEFAULTS["zero_variance"] | (cfg or {})
     if not snap.frames:
         return _skip("zero_variance", "no readable frames")
-    eps = cfg.get("eps", 1e-6)
+    eps = cfg["eps"]
     flat = []
     for idx in sorted(snap.frames):
         for col in ("observation.state", "action"):
@@ -1745,7 +1469,6 @@ def check_zero_variance(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
 
 
 def check_schema_consistency(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
     if len(snap.frames) < 2:
         return _skip("schema_consistency", "need >=2 readable episodes to compare")
     problems = []
@@ -1774,7 +1497,6 @@ def check_schema_consistency(snap: DatasetSnapshot, cfg: dict | None = None) -> 
 
 
 def check_frame_continuity(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
     if not snap.frames:
         return _skip("frame_continuity", "no readable frames")
     # three defect classes with different repairs; order = report order
@@ -1791,144 +1513,108 @@ def check_frame_continuity(snap: DatasetSnapshot, cfg: dict | None = None) -> Ch
                 (idx, f"{n} rows vs declared length {declared[idx]}")
             )
             continue
-        if "frame_index" in df.columns:
-            fi = np.asarray(df["frame_index"])
-            if fi.dtype.kind not in "iu":
-                by_class["holes"].append((idx, "frame_index must contain integers"))
-                continue
-            if fi.size and (fi != np.arange(fi.size)).any():
-                if np.array_equal(np.sort(fi), np.arange(fi.size)):
-                    # complete but reordered: FAIL, not WARN — official readers
-                    # use row position as frame identity, so shuffled storage
-                    # corrupts consumers even though no value is missing
-                    by_class["reordering"].append(
-                        (
-                            idx,
-                            "rows stored out of order (complete, sortable by frame_index); "
-                            "consumers reading by row position get shuffled frames",
-                        )
-                    )
-                else:
-                    first_hole = int(np.flatnonzero(fi != np.arange(fi.size))[0])
-                    by_class["holes"].append(
-                        (idx, f"frame_index has holes (first at {first_hole})")
-                    )
-    problems = by_class["length_mismatch"] + by_class["reordering"] + by_class["holes"]
+        if "frame_index" not in df:
+            continue
+        fi = np.asarray(df["frame_index"])
+        if fi.dtype.kind not in "iu":
+            by_class["holes"].append((idx, "frame_index must contain integers"))
+            continue
+        expected = np.arange(fi.size)
+        if np.array_equal(fi, expected):
+            continue
+        if np.array_equal(np.sort(fi), expected):
+            message = (
+                "rows stored out of order (complete, sortable by frame_index); "
+                "consumers reading by row position get shuffled frames"
+            )
+            by_class["reordering"].append((idx, message))
+        else:
+            first = int(np.flatnonzero(fi != expected)[0])
+            by_class["holes"].append((idx, f"frame_index has holes (first at {first})"))
+    problems = [item for items in by_class.values() for item in items]
     if problems:
         parts = [f"{len(v)} {k}" for k, v in by_class.items() if v]
         return _fail(
             "frame_continuity",
             f"continuity problems: {', '.join(parts)}",
             problems=problems[:10],
-            episodes=sorted({p[0] for p in problems if isinstance(p[0], int)}),
+            episodes=_episode_ids(p[0] for p in problems),
         )
     return _ok("frame_continuity")
 
 
 def check_index_column(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    """Global row identity: index == episode_offset + frame_index, per row.
-
-    The official writer stamps `index` as a global chronological counter while
-    consumers address frames by row position, so an `index` column that
-    disagrees with episode_offset + frame_index (order-independent, compared
-    per row) means a rewrite/concatenation accident — every consumer trusting
-    `index` as time order is silently wrong. Offset accumulates *declared*
-    lengths, so the verdict holds under --max-episodes sampling. These lengths
-    also define the exact v3 windows, independently of which frames are loaded.
-    """
-    cfg = cfg or {}
+    """Check global indices against declared lengths, including unsampled offsets."""
     if not snap.episodes:
         return _skip("index_column", "episode metadata unreadable")
-    v3 = (snap.info or {}).get("codebase_version") == "v3.0"
     has_cols = bool(snap.frames) and all(
-        "index" in df.columns and "frame_index" in df.columns for df in snap.frames.values()
+        "index" in df and "frame_index" in df for df in snap.frames.values()
     )
     no_rows = (
         "index/frame_index column absent from sampled frames"
         if snap.frames
         else "no readable frames"
     )
-    if not v3 and not has_cols:
+    if not has_cols and not snap.v3:
         return _skip("index_column", no_rows)
-
-    def ep_len(ep: dict) -> int | None:
-        if ep.get("length") is not None:
-            return int(ep["length"])
-        raw_idx = ep.get("episode_index")
-        if not isinstance(raw_idx, int):
-            return None
-        loaded = snap.frames.get(raw_idx)
-        return len(loaded) if loaded is not None else None
 
     window_problems: list[tuple[int, str]] = []
     row_problems: list[tuple[int, str]] = []
-    checked = 0
-    offset = 0
+    offset = checked = 0
     for ep in sorted(snap.episodes, key=lambda e: e.get("episode_index", -1)):
-        raw_idx = ep.get("episode_index")
-        if not isinstance(raw_idx, int):
+        idx = ep.get("episode_index")
+        if not isinstance(idx, int):
             break
-        idx = raw_idx
-        ln = ep_len(ep)
-        if ln is None:
-            # offset chain broken: later episodes have no trustworthy anchor
-            break
-        if v3:
-            start, stop = ep.get("dataset_from_index"), ep.get("dataset_to_index")
-            if (
-                type(start) is not int
-                or type(stop) is not int
-                or (start, stop) != (offset, offset + ln)
-            ):
-                window_problems.append(
-                    (idx, f"declared window [{start},{stop}) must equal [{offset},{offset + ln})")
-                )
         df = snap.frames.get(idx)
-        if has_cols and df is not None and len(df):
-            indices = np.asarray(df["frame_index"])
-            actual = np.asarray(df["index"])
-            if indices.dtype.kind not in "iu" or actual.dtype.kind not in "iu":
-                row_problems.append((idx, "index and frame_index must contain integers"))
-                offset += ln
-                continue
-            expected = offset + indices
-            checked += len(df)
-            bad = int((actual != expected).sum())
-            if bad:
-                first = int(np.flatnonzero(actual != expected)[0])
-                row_problems.append(
-                    (
-                        idx,
-                        f"{bad}/{len(df)} rows ({bad / len(df):.1%}) index != "
-                        f"episode_offset + frame_index (first at row {first})",
-                    )
-                )
-        offset += ln
-    if window_problems or row_problems:
-        problems = window_problems + row_problems
-        descriptions = []
+        length = ep.get("length")
+        if length is None:
+            if df is None:
+                break  # Later episodes have no reliable anchor.
+            length = len(df)
+        base, offset = offset, offset + int(length)
+        if snap.v3:
+            start, stop = ep.get("dataset_from_index"), ep.get("dataset_to_index")
+            if type(start) is not int or type(stop) is not int or (start, stop) != (base, offset):
+                msg = f"declared window [{start},{stop}) must equal [{base},{offset})"
+                window_problems.append((idx, msg))
+        if not has_cols or df is None or not len(df):
+            continue
+        indices, actual = np.asarray(df["frame_index"]), np.asarray(df["index"])
+        if indices.dtype.kind not in "iu" or actual.dtype.kind not in "iu":
+            row_problems.append((idx, "index and frame_index must contain integers"))
+            continue
+        checked += len(df)
+        mismatches = actual != base + indices
+        if bad := int(mismatches.sum()):
+            first = int(mismatches.argmax())
+            msg = (
+                f"{bad}/{len(df)} rows ({bad / len(df):.1%}) index != "
+                f"episode_offset + frame_index (first at row {first})"
+            )
+            row_problems.append((idx, msg))
+    if problems := window_problems + row_problems:
+        reasons = []
         if window_problems:
-            descriptions.append(f"{len(window_problems)} invalid episode window(s)")
+            reasons.append(f"{len(window_problems)} invalid episode window(s)")
         if row_problems:
-            descriptions.append(f"{len(row_problems)} episode(s) with mislabeled index column")
+            reasons.append(f"{len(row_problems)} episode(s) with mislabeled index column")
         return _fail(
             "index_column",
-            "; ".join(descriptions),
+            "; ".join(reasons),
             problems=problems[:10],
             episodes=sorted({idx for idx, _ in row_problems}),
         )
     if not has_cols:
         return _skip("index_column", no_rows)
-    if checked == 0:
+    if not checked:
         return _skip("index_column", "no anchored episodes to check")
     return _ok("index_column", f"{checked} sampled rows match episode_offset + frame_index")
 
 
 def check_training_readiness(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
     if snap.episodes is None:
         return _skip("training_readiness", "episode metadata unreadable")
-    chunk_size = cfg.get("chunk_size")
+    chunk_size = (cfg or {}).get("chunk_size")
     if not chunk_size:
         return _skip(
             "training_readiness",
@@ -1938,7 +1624,7 @@ def check_training_readiness(snap: DatasetSnapshot, cfg: dict | None = None) -> 
     too_short = [
         ep.get("episode_index") for ep in snap.episodes if ep.get("length", 0) <= chunk_size
     ]
-    min_len = min(lengths) if lengths else 0
+    min_len = min(lengths, default=0)
     if too_short:
         return _fail(
             "training_readiness",
@@ -1952,7 +1638,6 @@ def check_training_readiness(snap: DatasetSnapshot, cfg: dict | None = None) -> 
 
 
 def check_portability(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
     if snap.metadata_only:
         return _skip("portability", "metadata-only run; dataset tree not scanned")
     if not snap.root.is_dir():
@@ -1994,32 +1679,21 @@ def check_portability(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRe
 
 
 def check_duplicate_episodes(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
     if len(snap.frames) < 2:
         return _skip("duplicate_episodes", "need >=2 readable episodes")
 
-    hashes: dict[str, list[int]] = {}
-    for idx in sorted(snap.frames):
-        h = snap.trajectory_digest(idx)
-        if h is not None:
-            hashes.setdefault(h, []).append(idx)
-    dupes = {h: eps for h, eps in hashes.items() if len(eps) > 1}
-    if dupes:
-        pairs = list(dupes.values())[:10]
-        # 'episodes' drives --from-check: the later members whose removal
-        # breaks the duplication (first member of each group stays)
-        drop_later = sorted({ep_i for grp in dupes.values() for ep_i in grp[1:]})
+    if dupes := snap.duplicate_groups(snap.frames):
+        drop_later = sorted(idx for group in dupes for idx in group[1:])
         return _warn(
             "duplicate_episodes",
             f"{len(dupes)} group(s) of byte-identical state/action trajectories",
-            groups=pairs,
+            groups=dupes[:10],
             episodes=drop_later,
         )
     return _ok("duplicate_episodes")
 
 
 def check_splits(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    cfg = cfg or {}
     if snap.info is None:
         return _skip("splits", "info.json unreadable")
     splits = snap.info.get("splits", {})
@@ -2036,14 +1710,11 @@ def check_splits(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
         ranges[name] = (start, stop)
     if len(ranges) < 2:
         return _ok("splits", "single split, no leakage possible")
-    overlaps = []
-    names = list(ranges)
-    for i, n1 in enumerate(names):
-        for n2 in names[i + 1 :]:
-            a1, b1 = ranges[n1]
-            a2, b2 = ranges[n2]
-            if max(a1, a2) < min(b1, b2):
-                overlaps.append((n1, n2))
+    overlaps = [
+        (a, b)
+        for (a, (start_a, end_a)), (b, (start_b, end_b)) in combinations(ranges.items(), 2)
+        if max(start_a, start_b) < min(end_a, end_b)
+    ]
     if overlaps:
         return _fail("splits", f"episode ranges overlap: {overlaps}", overlaps=overlaps)
     return _ok("splits", f"{len(ranges)} disjoint splits")
@@ -2051,11 +1722,10 @@ def check_splits(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
 
 def check_video_sync(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
     """Compare camera coverage durations. File-local offsets have independent origins."""
-    cfg = cfg or {}
+    cfg = DEFAULTS["video_sync"] | (cfg or {})
     if snap.info is None or snap.episodes is None:
         return _skip("video_sync", "info.json or episode metadata unreadable")
-    version = (snap.info or {}).get("codebase_version")
-    if version != "v3.0":
+    if not snap.v3:
         return _skip(
             "video_sync",
             "v2.x stores no per-camera timestamps in metadata (videos are cut per episode)",
@@ -2063,22 +1733,17 @@ def check_video_sync(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRes
     keys = _video_keys(snap.info)
     if len(keys) < 2:
         return _ok("video_sync", "single video stream, nothing to sync")
-    tolerance = cfg.get("tolerance", 0.05)
+    tolerance = cfg["tolerance"]
     problems: list[tuple] = []
     for ep in snap.episodes:
         idx = ep.get("episode_index")
-        spans = {}
+        durations = []
         for key in keys:
-            span = _video_span(ep, key)
-            if span is None:
+            if span := _video_span(ep, key):
+                durations.append(span[1] - span[0])
+            else:
                 problems.append((idx, key, "missing or invalid camera timestamps"))
-                continue
-            spans[key] = span
-        if len(spans) < 2:
-            continue
-        durations = [end - start for start, end in spans.values()]
-        spread = max(durations) - min(durations)
-        if spread > tolerance:
+        if len(durations) > 1 and (spread := max(durations) - min(durations)) > tolerance:
             problems.append((idx, f"camera duration spread {spread:.3f}s > {tolerance:.3f}s"))
     if problems:
         episodes = sorted({p[0] for p in problems if isinstance(p[0], int)})
@@ -2132,14 +1797,7 @@ def run_all(
     on_progress: Callable[[str], None] | None = None,
     cache_dir: Path | None = None,
 ) -> list[CheckResult]:
-    """Run every expectation; profile remaps severities per check.
-
-    A check disabled via `enabled: false` is not executed at all — it reports
-    SKIP naming the profile, and contributes no episodes to --from-check.
-    on_progress receives stage starts and updates from long-running checks.
-    """
-    from tailor.profile import remap
-
+    """Run enabled checks in report order, applying severity overrides after execution."""
     profile = profile or {}
     results = []
     for name, fn in EXPECTATIONS.items():

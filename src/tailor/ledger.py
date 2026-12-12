@@ -1,13 +1,8 @@
-"""Provenance ledger (the Register stage): an append-only account of what
-tailor did to a dataset, stored inside the dataset so it travels with the data.
-
-One JSON line per event in meta/tailor_ledger.jsonl. Events are written by
-filter (into the OUTPUT dataset, as its birth record) and clean (in place).
-check never writes — acceptance is read-only.
-"""
+"""Append-only dataset lineage in meta/."""
 
 import hashlib
 import json
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,13 +12,7 @@ LEDGER_NAME = "tailor_ledger.jsonl"
 
 
 def dataset_fingerprint(root: Path) -> str:
-    """Cheap structural identity: episode count, total frames, file sizes.
-
-    Not cryptographic content hashing — the goal is to notice 'this is a
-    different dataset' in milliseconds, not to prove byte-level provenance.
-    Video files are included: they carry most of the bytes, and clean/filter
-    both touch data whose only cheap signature is size.
-    """
+    """Cheap structural identity from info.json and file sizes, not a content checksum."""
     h = hashlib.sha256()
     info_path = root / "meta" / "info.json"
     if info_path.is_file():
@@ -48,15 +37,9 @@ def read_ledger(root: Path) -> list[dict]:
         return []
     events = []
     for line in p.read_text().splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
+        # A torn final line must not hide earlier history.
+        with suppress(json.JSONDecodeError):
             events.append(json.loads(line))
-        except json.JSONDecodeError:
-            # append-only, self-written: a torn tail line (crash mid-write)
-            # must not take the whole provenance view down with it
-            continue
     return events
 
 
@@ -68,6 +51,14 @@ def append_event(root: Path, event: dict) -> Path:
     with p.open("a") as fh:
         fh.write(json.dumps(event, ensure_ascii=False) + "\n")
     return p
+
+
+def publish(staged: Path, target: Path, event: dict) -> None:
+    """Recheck the destination after validation and ledger I/O."""
+    append_event(staged, event)
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(f"output already exists: {target}")
+    staged.rename(target)
 
 
 def event_for_filter(

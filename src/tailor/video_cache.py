@@ -47,6 +47,10 @@ def cached_measures(
         if progress:
             progress(f"video_content cache {message}: {path.name}")
 
+    import av
+    import numpy as np
+
+    variant = (av.__version__, av.library_versions, np.__version__, *variant)
     # Bump schema whenever the extracted features or sampling algorithm change.
     digest = hashlib.sha256(json.dumps(["tailor-video-v1", variant], sort_keys=True).encode())
     before = _stamp(path)

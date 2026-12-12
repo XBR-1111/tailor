@@ -1,33 +1,16 @@
-"""Acceptance profiles: configurable dataset requirements.
+"""Validate per-check YAML settings. Reject unknown options before running any checks."""
 
-The suite ships with sane defaults, but "what counts as acceptable" differs
-per robot, task and training config. A profile (YAML) declares per-check
-thresholds and severities; tailor is the engine that executes it.
-
-    # my_requirements.yaml
-    checks:
-      episode_lengths:
-        min: 10
-      timestamps:
-        spacing_tolerance: 0.2
-      fps:
-        allowed: [30, 50]
-
-Unknown check names or keys are rejected loudly — a typo in a requirements
-file must fail fast, not silently keep a default that was meant to change.
-"""
-
-import math
+from copy import deepcopy
 from pathlib import Path
 from sys import float_info
 
 import yaml
 
-from tailor.expectations import EXPECTATIONS
+from tailor.loader import SUPPORTED_VERSIONS
 from tailor.model import Status
 
 DEFAULTS: dict = {
-    "codebase_version": {"allowed": ["v2.0", "v2.1", "v3.0"]},
+    "codebase_version": {"allowed": list(SUPPORTED_VERSIONS)},
     "fps": {"allowed": None},  # None = any positive fps
     "episode_lengths": {"min": 2},
     "timestamps": {"spacing_tolerance": 0.1},
@@ -53,16 +36,22 @@ DEFAULTS: dict = {
     "video_sync": {"tolerance": 0.05},
     "zero_variance": {"eps": 1e-6},
     "training_readiness": {"chunk_size": None},
-    "action_quality": {
-        "frozen_frames": 10,
-        "clip_run": 5,
-        "jump_sigma": 8,
-        "jump_ratio": 0.01,
-    },
+    "action_quality": {"frozen_frames": 10, "clip_run": 5, "jump_sigma": 8, "jump_ratio": 0.01},
 }
 
 # severities a profile may remap; PASS is never remappable
 _REMAPPABLE = {Status.WARN, Status.FAIL}
+_INTEGER_OPTIONS = frozenset(
+    [
+        "min",
+        "chunk_size",
+        "frozen_frames",
+        "clip_run",
+        "head_frames",
+        "tail_frames",
+        "frame_tolerance",
+    ]
+)
 
 
 class ProfileError(Exception):
@@ -82,9 +71,7 @@ def load_profile(path: Path) -> dict:
 
 def _validate_value(name: str, key: str, value: object) -> None:
     def number(x: object) -> bool:
-        return (
-            isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x >= 0
-        )
+        return isinstance(x, (float, int)) and not isinstance(x, bool) and 0 <= x <= float_info.max
 
     if key == "allowed":
         if name == "fps" and value is None:
@@ -99,15 +86,7 @@ def _validate_value(name: str, key: str, value: object) -> None:
         if isinstance(value, list) and all(v in ("prefix", "mid", "suffix") for v in value):
             return
         expected = "a list of prefix, mid or suffix"
-    elif key in (
-        "min",
-        "chunk_size",
-        "frozen_frames",
-        "clip_run",
-        "head_frames",
-        "tail_frames",
-        "frame_tolerance",
-    ):
+    elif key in _INTEGER_OPTIONS:
         if key == "chunk_size" and value is None:
             return
         lower = 0 if key in ("frame_tolerance", "min") else 1
@@ -127,6 +106,8 @@ def _validate_value(name: str, key: str, value: object) -> None:
 
 def parse_profile(raw: object) -> dict:
     """Validate an already parsed profile, including inline recipe checks."""
+    from tailor.expectations import EXPECTATIONS
+
     if not isinstance(raw, dict) or "checks" not in raw:
         raise ProfileError("profile must be a mapping with a top-level 'checks' key")
     checks = raw["checks"]
@@ -143,43 +124,32 @@ def parse_profile(raw: object) -> dict:
         if not isinstance(cfg, dict):
             raise ProfileError(f"checks.{name} must be a mapping")
         defaults = DEFAULTS.get(name, {})
-        merged = dict(defaults)
+        merged = deepcopy(defaults)
         for key, value in cfg.items():
+            field = f"checks.{name}.{key}"
             if key == "severity":
-                sev = str(value).upper()
-                if sev not in ("WARN", "FAIL"):
-                    raise ProfileError(
-                        f"checks.{name}.severity must be WARN or FAIL, got {value!r}"
-                    )
-                merged["severity"] = sev
-            elif key == "enabled":
-                # orthogonal to severity: a disabled check is not run at all
-                # (its SKIP row names the profile as the reason)
+                severity = str(value).upper()
+                if severity not in ("WARN", "FAIL"):
+                    raise ProfileError(f"{field} must be WARN or FAIL, got {value!r}")
+                value = severity
+            elif key == "enabled" or isinstance(defaults.get(key), bool):
                 if not isinstance(value, bool):
-                    raise ProfileError(
-                        f"checks.{name}.enabled must be true or false, got {value!r}"
-                    )
-                merged["enabled"] = value
+                    raise ProfileError(f"{field} must be true or false, got {value!r}")
             elif key not in defaults:
                 raise ProfileError(f"checks.{name} has no configurable key '{key}'")
-            elif name == "video_content" and key == "flicker_enabled":
-                if not isinstance(value, bool):
-                    raise ProfileError(f"checks.{name}.{key} must be true or false, got {value!r}")
-                merged[key] = value
-            elif name == "video_content" and key.startswith("flicker_"):
+            elif key.startswith("flicker_"):
                 if type(value) not in (int, float) or not 0 < value <= float_info.max:
-                    raise ProfileError(f"checks.{name}.{key} must be a positive finite number")
-                merged[key] = value
+                    raise ProfileError(f"{field} must be a positive finite number")
             else:
                 _validate_value(name, key, value)
-                merged[key] = value
+            merged[key] = value
         profile[name] = merged
     return profile
 
 
 def default_profile() -> dict:
     """The built-in defaults, same shape as load_profile output."""
-    return {name: dict(cfg) for name, cfg in DEFAULTS.items()}
+    return deepcopy(DEFAULTS)
 
 
 def remap(result_status: Status, cfg: dict) -> Status:

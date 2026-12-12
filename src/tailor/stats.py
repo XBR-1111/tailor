@@ -1,11 +1,4 @@
-"""Numerically stable streaming statistics over episode/file chunks.
-
-Mean/std use the Chan et al. parallel-merge form of Welford's algorithm:
-each chunk reduces to (count, mean, M2) with numpy, chunks merge pairwise.
-This is one pass, O(chunk) memory, and does not suffer the catastrophic
-cancellation of the naive sum-of-squares formula — datasets too big to
-concatenate in memory (the reason this module exists) reduce exactly.
-"""
+"""Merge per-chunk moments with the Chan-Welford formulas in bounded memory."""
 
 from __future__ import annotations
 
@@ -16,11 +9,7 @@ import numpy as np
 
 @dataclass
 class RunningStats:
-    """Stream min/max/mean/std over (n_frames, dims) chunks.
-
-    update() with each chunk; read .min/.max/.mean/.std/.count at the end.
-    Before the first sample, count is empty and other properties raise ValueError.
-    """
+    """Per-column moments. Before any samples, count is empty and other reads raise."""
 
     _count: int = 0
     _min: np.ndarray | None = None
@@ -62,26 +51,24 @@ class RunningStats:
         dims = 0 if self._mean is None else self._mean.size
         return np.full(dims, self._count, dtype=np.int64)
 
+    @staticmethod
+    def _require(value: np.ndarray | None) -> np.ndarray:
+        if value is None:
+            raise ValueError("no data")
+        return value
+
     @property
     def min(self) -> np.ndarray:
-        if self._min is None:
-            raise ValueError("no data")
-        return self._min
+        return self._require(self._min)
 
     @property
     def max(self) -> np.ndarray:
-        if self._max is None:
-            raise ValueError("no data")
-        return self._max
+        return self._require(self._max)
 
     @property
     def mean(self) -> np.ndarray:
-        if self._mean is None:
-            raise ValueError("no data")
-        return self._mean
+        return self._require(self._mean)
 
     @property
     def std(self) -> np.ndarray:
-        if self._m2 is None:
-            raise ValueError("no data")
-        return np.sqrt(self._m2 / self._count)
+        return np.sqrt(self._require(self._m2) / self._count)

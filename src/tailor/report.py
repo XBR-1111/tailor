@@ -1,6 +1,7 @@
 """Terminal and JSON report rendering for `tailor check`."""
 
 import json
+from dataclasses import asdict
 
 from rich.console import Console
 from rich.table import Table
@@ -16,12 +17,14 @@ _STATUS_STYLE = {
 
 
 def _counts(results: list[CheckResult]) -> tuple[int, int, int, int]:
-    """(fails, warns, passes, skips) — skips counted too: a meta-only run
-    shows 11 passed + 11 skipped, and hiding the skips makes '22 checks'
-    look like '11 checks'."""
     fails, warns, passes = summarize(results)
     skips = sum(r.status == Status.SKIP for r in results)
     return fails, warns, passes, skips
+
+
+def _summary(fails: int, warns: int, passes: int, skips: int) -> str:
+    summary = f"{passes} passed, {warns} warn, {fails} failed"
+    return summary + (f", {skips} skipped" if skips else "")
 
 
 def render_terminal(results: list[CheckResult], dataset: str) -> None:
@@ -35,10 +38,7 @@ def render_terminal(results: list[CheckResult], dataset: str) -> None:
         table.add_row(r.name, _STATUS_STYLE[r.status], r.message)
     console.print(table)
     verdict = "[red]REJECTED[/red]" if fails else "[green]ACCEPTED[/green]"
-    footer = f"{verdict}  ·  {passes} passed, {warns} warn, {fails} failed"
-    if skips:
-        footer += f", {skips} skipped"
-    console.print(footer)
+    console.print(f"{verdict}  ·  {_summary(fails, warns, passes, skips)}")
 
 
 def render_json(results: list[CheckResult], dataset: str, *, scope: dict | None = None) -> str:
@@ -48,21 +48,8 @@ def render_json(results: list[CheckResult], dataset: str, *, scope: dict | None 
             "dataset": dataset,
             **({"scope": scope} if scope is not None else {}),
             "verdict": "rejected" if fails else "accepted",
-            "summary": {
-                "passed": passes,
-                "warn": warns,
-                "failed": fails,
-                "skipped": skips,
-            },
-            "checks": [
-                {
-                    "name": r.name,
-                    "status": r.status.value,
-                    "message": r.message,
-                    "details": r.details,
-                }
-                for r in results
-            ],
+            "summary": {"passed": passes, "warn": warns, "failed": fails, "skipped": skips},
+            "checks": [asdict(r) for r in results],
         },
         indent=2,
         ensure_ascii=False,
@@ -74,9 +61,7 @@ def render_markdown(results: list[CheckResult], dataset: str) -> str:
     fails, warns, passes, skips = _counts(results)
     verdict = "REJECTED" if fails else ("ACCEPTED WITH WARNINGS" if warns else "ACCEPTED")
     icon = {"PASS": "✅", "WARN": "⚠️", "FAIL": "❌", "SKIP": "➖"}  # noqa: RUF001
-    summary = f"{passes} passed, {warns} warn, {fails} failed"
-    if skips:
-        summary += f", {skips} skipped"
+    summary = _summary(fails, warns, passes, skips)
     lines = [
         "# tailor — acceptance report",
         "",

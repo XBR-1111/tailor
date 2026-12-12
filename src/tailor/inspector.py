@@ -2,7 +2,6 @@
 
 import base64
 import json
-import math
 from html import escape
 from pathlib import Path
 
@@ -85,15 +84,10 @@ def inspect_episode(root: Path, episode: int, samples: int, candidate: bool) -> 
     ep = next((e for e in snap.episodes or [] if e["episode_index"] == episode), None)
     if not ep or ep["length"] <= 0:
         raise ValueError("unknown or empty episode")
-    fps = snap.info.get("fps")
-    if (
-        not isinstance(fps, (float, int))
-        or isinstance(fps, bool)
-        or not math.isfinite(fps)
-        or fps <= 0
-    ):
+    fps = snap.fps
+    if fps is None:
         raise ValueError("invalid fps")
-    v3 = snap.info.get("codebase_version") == "v3.0"
+    v3 = snap.v3
     proposals = (
         {c["camera"]: c for c in plan_relink(snap) if c["episode"] == episode} if candidate else {}
     )

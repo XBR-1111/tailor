@@ -10,6 +10,12 @@ import av
 from tailor.expectations import _rotation_degrees
 
 
+def _on_grid(frame: av.VideoFrame, index: int, rate: Fraction) -> bool:
+    if frame.pts is None or frame.time_base is None:
+        return False
+    return frame.pts * frame.time_base == index / rate
+
+
 def _encode(source: Path, dest: Path, crf: int) -> int:
     count = 0
     with av.open(str(source)) as original:
@@ -28,11 +34,7 @@ def _encode(source: Path, dest: Path, crf: int) -> int:
             encoder.pix_fmt = "yuv420p"
             encoder.options = {"crf": str(crf)}
             for frame in original.decode(stream):
-                if (
-                    frame.pts is None
-                    or frame.time_base is None
-                    or frame.pts * frame.time_base != Fraction(count, 1) / rate
-                ):
+                if not _on_grid(frame, count, rate):
                     raise ValueError(f"{source.name}: expected a zero-based constant frame rate")
                 if (frame.width, frame.height) != size or getattr(frame, "rotation", False):
                     raise ValueError(f"{source.name}: geometry changed or rotated")
@@ -52,11 +54,7 @@ def _encode(source: Path, dest: Path, crf: int) -> int:
             raise ValueError("encoded dimensions or cadence changed")
         decoded = 0
         for frame in verified.decode(video):
-            if (
-                frame.pts is None
-                or frame.time_base is None
-                or frame.pts * frame.time_base != Fraction(decoded, 1) / rate
-            ):
+            if not _on_grid(frame, decoded, rate):
                 raise ValueError("encoded presentation timestamps changed")
             decoded += 1
         if count != decoded:

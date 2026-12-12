@@ -1,14 +1,4 @@
-"""Version-to-version dataset diff: what changed between two deliveries.
-
-Compares meta-level artifacts only (info.json, episodes metadata, stats.json,
-video shard pointers and file sizes) — no frame Parquet parsing, no decoding — so a
-diff stays inside the same seconds-scale budget as check.
-
-Two deliveries of "the same" dataset differ in ways that matter downstream:
-an episode silently dropped, a feature renamed, a video shard re-encoded,
-normalization statistics drifting. The exit code answers "did anything
-change": 0 = identical, 1 = differences found.
-"""
+"""Compare metadata, statistics, video pointers and sizes without decoding frames."""
 
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from tailor.loader import load_snapshot
+from tailor.loader import load_snapshot, read_json_object
 
 # stats drift beyond this relative change is reported (mean/std are the
 # numbers a training config inherits; silent drift breaks comparability)
@@ -42,16 +32,7 @@ class DiffReport:
     stats_changed: list[str] = field(default_factory=list)
 
     def has_differences(self) -> bool:
-        return bool(
-            self.structural
-            or self.features
-            or self.episodes_added
-            or self.episodes_removed
-            or self.length_changed
-            or self.video_repointed
-            or self.video_resized
-            or self.stats_changed
-        )
+        return any(isinstance(items, list) and items for items in vars(self).values())
 
 
 def _summarize(root: Path) -> dict:
@@ -111,21 +92,12 @@ def _diff_episodes(old: dict, new: dict, out: DiffReport) -> None:
 
 
 def _video_files(snap: Any) -> dict[tuple[str, str], Path]:
-    """Every video file on disk, keyed by (video_key, relative path).
-
-    Layout differs by version: v3 puts the key first (videos/{key}/chunk-…),
-    v2 lets the chunk wrap it (videos/chunk-…/{key}/…). The key is whichever
-    path segment is neither 'chunk-*' nor a file.
-    """
-    root = getattr(snap, "root", None)
-    if root is None or not (Path(root) / "videos").is_dir():
-        return {}
-    out: dict[tuple[str, str], Path] = {}
-    for path in (Path(root) / "videos").rglob("*.mp4"):
-        rel = str(path.relative_to(Path(root) / "videos"))
-        parts = rel.split("/")
-        key = next((p for p in parts[:-1] if not p.startswith("chunk-")), "")
-        out[(key, rel)] = path
+    root = Path(snap.root) / "videos"
+    out = {}
+    for path in root.rglob("*.mp4"):
+        rel = path.relative_to(root)
+        key = next((p for p in rel.parts[:-1] if not p.startswith("chunk-")), "")
+        out[key, str(rel)] = path
     return out
 
 
@@ -141,18 +113,7 @@ def _diff_video_sizes(old: dict, new: dict, out: DiffReport) -> None:
 
 
 def _diff_stats(old: dict, new: dict, out: DiffReport) -> None:
-    import json
-
-    def load(path: Path) -> dict | None:
-        p = path / "meta" / "stats.json"
-        if not p.is_file():
-            return None
-        try:
-            return json.loads(p.read_text())
-        except json.JSONDecodeError:
-            return None
-
-    os_, ns_ = load(old["root"]), load(new["root"])
+    os_, ns_ = (read_json_object(x["root"] / "meta" / "stats.json") for x in (old, new))
     if os_ is None and ns_ is None:
         return
     if os_ is None or ns_ is None:

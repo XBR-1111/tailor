@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `check` and `batch` accept `--episodes` for targeted review and `--cache-dir`
+  for optional video measurement reuse across runs and threshold changes.
 - `inspect` builds offline multi-camera contact sheets with recorded frame values.
 - `relink` previews and verifies a detached final v3 video shard, then optionally
   writes a rechecked copy with an audit record.
@@ -18,6 +20,8 @@ All notable changes to this project are documented here. The format follows
 - Repeatable local benchmarks with `scripts/bench.py --dataset PATH`.
 
 ### Changed
+- Sampled v3 checks filter Parquet rows before pandas conversion and seek
+  to requested video intervals on regular timelines.
 - Metadata commands and simple filter previews avoid reading frame tables.
 - Statistics merge incrementally. Timestamp detection reads only two columns.
 - Invalid profile thresholds and duplicate episode IDs fail before frame loading.

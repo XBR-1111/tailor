@@ -57,3 +57,36 @@ uv run python scripts/bench.py --episodes 3 --frames 20 --repeat 1
 Without a dataset path, the benchmark builds fresh v2.1 and v3.0 fixtures in
 temporary directories. Generation time is excluded. Defaults encode 300,000
 video frames across both formats and can take several minutes.
+
+## Targeted and repeated video review
+
+These measurements use the local **relinked copy** of Unitree H1 above.
+The copy has 38 ten-second episodes at 50 fps, with two cameras and three
+video files. The right camera shares one 380-second file. The baseline is
+`1a65991`. Both versions use the same profile with flicker screening enabled.
+Each timed invocation includes process startup and the other acceptance checks.
+
+| Deep video check | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| Last episode, no measurement cache, median of 3 each | 28.822 s | 2.082 s | 13.8× |
+| All episodes, first cache fill vs. baseline without cache, 1 each | 60.618 s | 55.511 s | 1.1× |
+| All episodes, existing cache, median of 3 vs. same single baseline | 60.618 s | 1.373 s | 44.1× |
+
+For each matching scope the JSON output was byte-identical to the baseline.
+The small first-run difference may be ordinary timing variation. The last
+row requires unchanged videos and a compatible measurement cache. All runs
+can benefit from the operating system's file cache. No network storage was
+measured. A separate uncached run with `--episodes 0,17,37 --io-timeout 45`
+took 5.019 s and scanned all six selected camera segments.
+
+To reproduce, set DATA to the relinked directory. Use the same path string
+for both revisions. Run the second command once to measure the baseline.
+Start with an empty cache outside the dataset for the third command, then
+repeat it three times to measure reuse.
+
+```bash
+time tailor check "$DATA" -p examples/video-review.yaml --json --max-episodes 1 > last.json
+time tailor check "$DATA" -p examples/video-review.yaml --json > full.json
+time tailor check "$DATA" -p examples/video-review.yaml --json --cache-dir ./review-cache > cached.json
+cmp full.json cached.json
+```

@@ -27,7 +27,8 @@ Every command exits **0** on success, **2** when the input is unreadable.
 
 ```bash
 tailor check PATH [--profile FILE] [--json] [--markdown FILE] [--html FILE]
-                  [--fail-on-warn] [--fail-on-skip] [--max-episodes N [--sample first|last]]
+                  [--fail-on-warn] [--fail-on-skip]
+                  [--episodes IDS | --max-episodes N [--sample first|last]] [--cache-dir DIR]
                   [--full | --metadata-only] [--io-timeout SECONDS]
 ```
 
@@ -39,11 +40,30 @@ tailor check PATH [--profile FILE] [--json] [--markdown FILE] [--html FILE]
 | `--markdown FILE` | write a PR/dataset-card friendly report |
 | `--fail-on-warn` | treat WARN as failure for the exit code (strict CI gate) |
 | `--fail-on-skip` | exit **3** when any check was SKIPped — a remote meta-only run leaves file-dependent checks unjudged, and a green exit there is not a full pass |
+| `--episodes IDS` | select frame data and deep video checks by episode ID, e.g. `--episodes 0,17,37`. Unknown IDs, metadata-only mode and combinations with `--max-episodes` return exit 2. JSON lists the selected IDs in `scope.episode_ids` |
+| `--cache-dir DIR` | reuse video measurements in a trusted local directory outside the inputs. Requires a profile enabling `video_content` to have any effect |
 | `--max-episodes N` | load frame data for up to N episodes (N ≥ 1). Dataset-wide checks such as `video_files`, `video_streams` and `video_black` still run |
 | `--sample first\|last` | choose which N episodes supply frames. The default `last` covers the tail, where corruption can occur |
 | `--metadata-only` | check metadata without inspecting frame files or videos. ZIP inputs are still extracted. Incompatible with `--full` and `--max-episodes` |
 | `--full` | download all remote files. Required for remote frame sampling |
 | `--io-timeout SECONDS` | set a total deadline for the check, including input loading |
+
+For example, recheck episodes flagged in a previous report with
+`tailor check ./dataset --episodes 0,17,37 -p examples/video-review.yaml --cache-dir ./review-cache`.
+Global metadata, video file, stream and edge checks still run. A v3 sample
+checks the entire episode index of each selected Parquet shard. On regular
+video timelines the decoder seeks to the selected interval in each shard,
+including a preceding frame for freeze detection. The decoder merges nearby intervals and
+seeks separately across long gaps. Uncertain seeks fall back to sequential
+decoding. A sample cannot certify unselected content.
+
+Caching is off by default. Each lookup reads the video bytes for SHA-256.
+Keys also distinguish decoder versions, time intervals and flicker extraction.
+Changing thresholds reuses measurements and recomputes verdicts. Hits and misses
+appear on stderr for single checks. Damaged entries are recomputed. Cache files
+include timestamps and brightness statistics. Keep them private and remove
+the cache directory when no longer needed. There is no automatic eviction.
+On slow network storage the extra read on a miss may increase elapsed time.
 
 The exit codes are **0** for accepted, **1** for rejected (including WARN with
 `--fail-on-warn`), **2** for unreadable input, **3** for SKIP with
@@ -158,7 +178,11 @@ tailor batch ./day1 ./day2 --jobs 2 --io-timeout 120 --json > batch.json
 
 Supply one or more local dataset paths. Each check runs in a separate process.
 `--jobs` limits concurrency (1 by default, up to 16). The timeout applies to
-each dataset independently. A failed check does not cancel later inputs.
+each dataset independently. `--episodes` selects the same IDs in every input.
+A shared `--cache-dir` must be outside every dataset. With a timeout, the batch
+allows up to one additional timeout interval to validate cache paths before
+starting workers. If validation times out, checks proceed without caching.
+A failed check does not cancel later inputs.
 `--metadata-only`, `--profile`, `--fail-on-warn` and `--fail-on-skip` apply to every input.
 Results preserve input order and include individual exit codes. The combined
 exit code prioritizes timeout (124), input or process errors (2), rejection (1),

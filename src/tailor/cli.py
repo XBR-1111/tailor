@@ -70,6 +70,12 @@ def check(
             "file-dependent checks unjudged — a green exit there is not a full pass)."
         ),
     ),
+    episodes: str | None = typer.Option(
+        None, "--episodes", help="Load frames for these comma-separated episode IDs."
+    ),
+    cache_dir: Path | None = typer.Option(
+        None, "--cache-dir", help="Reuse video content measurements outside the dataset."
+    ),
     max_episodes: int | None = typer.Option(
         None,
         "--max-episodes",
@@ -106,6 +112,8 @@ def check(
             ("--markdown", markdown),
             ("--html", html),
             ("--max-episodes", max_episodes),
+            ("--episodes", episodes),
+            ("--cache-dir", cache_dir),
         ):
             if value is not None:
                 args.append(f"{flag}={value}")
@@ -150,6 +158,20 @@ def check(
     if html and markdown and html.resolve() == markdown.resolve():
         input_error("--html and --markdown must use different output files")
         raise typer.Exit(2)
+    selected = None
+    if episodes is not None:
+        try:
+            parts = [part.strip() for part in episodes.split(",")]
+            if not all(part.isdecimal() for part in parts):
+                raise ValueError("expected comma-separated nonnegative IDs for --episodes")
+            selected = {int(part) for part in parts}
+            if metadata_only or max_episodes is not None:
+                raise ValueError(
+                    "--episodes cannot be combined with --max-episodes or --metadata-only"
+                )
+        except ValueError as exc:
+            input_error(str(exc))
+            raise typer.Exit(2) from exc
     if metadata_only and (full or max_episodes is not None):
         input_error("--metadata-only cannot be combined with --full or --max-episodes")
         raise typer.Exit(code=2)
@@ -160,6 +182,8 @@ def check(
     # A successful input resolution without a local path is a Hub snapshot.
     try:
         metadata_only = metadata_only or (not full and not path.exists())
+        if metadata_only and selected is not None:
+            raise ValueError("remote frame sampling requires --full")
         root = resolve_input(str(path), full=full)
     except (FileNotFoundError, NotADirectoryError) as e:
         input_error(str(e))
@@ -178,9 +202,21 @@ def check(
         else "Loading dataset metadata and frames",
         err=True,
     )
-    snap = load_snapshot(
-        root, max_episodes=max_episodes, sample=sample, metadata_only=metadata_only
-    )
+    try:
+        if cache_dir is not None:
+            from tailor.video_cache import validate_directory
+
+            validate_directory(cache_dir, root)
+        snap = load_snapshot(
+            root,
+            max_episodes=max_episodes,
+            sample=sample,
+            metadata_only=metadata_only,
+            episode_ids=selected,
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        input_error(str(exc))
+        raise typer.Exit(2) from exc
     if not snap.readable:
         reason = snap.metadata_error
         if not snap.info:
@@ -194,15 +230,25 @@ def check(
             reason = f"missing or invalid {location}"
         input_error(f"dataset unreadable: {reason}")
         raise typer.Exit(code=2)
-    results = run_all(snap, profile=prof, on_progress=lambda message: typer.echo(message, err=True))
-    scope = {
+    results = run_all(
+        snap,
+        profile=prof,
+        cache_dir=cache_dir,
+        on_progress=lambda message: typer.echo(message, err=True),
+    )
+    scope: dict = {
         "metadata_only": metadata_only,
         "episodes_total": len(snap.episodes or []),
         "episodes_loaded": len(snap.frames),
         "sample": sample if max_episodes is not None else None,
     }
     label = str(path)
-    if metadata_only:
+    if selected is not None:
+        scope["episode_ids"] = sorted(selected)
+        ids = ",".join(map(str, sorted(selected)))
+        count = f"{len(snap.frames)}/{len(snap.episodes or [])}"
+        label += f" (episodes {ids}, frames loaded for {count})"
+    elif metadata_only:
         label += " (metadata only)"
     elif max_episodes is not None:
         count = f"{len(snap.frames)}/{len(snap.episodes or [])}"
@@ -640,6 +686,8 @@ def sync(
 def batch(
     paths: list[Path] = typer.Argument(..., help="Dataset directories in reporting order."),
     jobs: int = typer.Option(1, "--jobs", min=1, max=16),
+    cache_dir: Path | None = typer.Option(None, "--cache-dir"),
+    episodes: str | None = typer.Option(None, "--episodes"),
     profile: Path | None = typer.Option(None, "--profile", "-p"),
     io_timeout: int | None = typer.Option(None, "--io-timeout", min=1),
     metadata_only: bool = typer.Option(False, "--metadata-only"),
@@ -663,6 +711,29 @@ def batch(
         options.append(f"--io-timeout={io_timeout}")
     if profile:
         options.append(f"--profile={profile}")
+    if episodes is not None:
+        options.append(f"--episodes={episodes}")
+    if cache_dir is not None:
+        from tailor.video_cache import validate_batch
+        from tailor.watchdog import supervise_check
+
+        if io_timeout:
+            code = supervise_check(
+                [str(cache_dir), *map(str, paths)], io_timeout, module="tailor.video_cache"
+            )
+            if code is None:
+                typer.echo("Cache path validation timed out. Continuing without caching.", err=True)
+                cache_dir = None
+            elif code:
+                raise typer.Exit(2)
+        else:
+            try:
+                validate_batch(cache_dir, paths)
+            except (ValueError, OSError, RuntimeError) as exc:
+                typer.echo(str(exc), err=True)
+                raise typer.Exit(2) from exc
+        if cache_dir is not None:
+            options.append(f"--cache-dir={cache_dir}")
     report = batch_check([path.absolute() for path in paths], jobs, options)
     if json_output:
         typer.echo(json.dumps(report, indent=2, ensure_ascii=False))

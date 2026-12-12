@@ -1199,9 +1199,13 @@ def check_video_black(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRe
 
 
 def _decode_content_measures(
-    path: Path, gray_width: int = 64, *, flicker: bool = False
+    path: Path,
+    gray_width: int = 64,
+    *,
+    flicker: bool = False,
+    intervals: list[tuple[float, float]] | None = None,
 ) -> dict | None:
-    """One full decode: per-frame brightness/dark share/MAD/repeat flags,
+    """Full or sampled decode: per-frame brightness/dark share/MAD/repeat flags,
     Laplacian variance every BLUR_EVERY frames, timestamps.
 
     Mirrors rdq's decode_pass, minus optical flow / phash (camera-swap and
@@ -1209,6 +1213,99 @@ def _decode_content_measures(
     """
     import av
 
+    try:
+        container = av.open(str(path))
+    except Exception:
+        return None
+    with container:
+        stream = container.streams.video[0]
+        # Keep global blur sampling phase and the predecessor frame for
+        # freeze detection. If presentation times are not on a regular grid,
+        # redo the ordinary sequential pass with its original frame numbering.
+        rate = _stream_fps(stream) if intervals else None
+        if intervals and rate and stream.start_time == 0 and stream.frames and stream.duration:
+            duration = _stream_duration_s(stream, container)
+            if duration and abs(duration * rate - stream.frames) < 0.01:
+                try:
+                    out: dict[str, list] = {}
+                    for window in _merged_intervals(intervals, rate):
+                        part = _measure_window(container, stream, window, rate, gray_width, flicker)
+                        for key, values in part.items():
+                            out.setdefault(key, []).extend(values)
+                    return out
+                except (ValueError, OverflowError, OSError, av.error.FFmpegError):
+                    return _decode_content_measures(path, gray_width, flicker=flicker)
+        return _measure_frames(_sequential_frames(container, stream), gray_width, flicker)
+    return None
+
+
+def _sequential_frames(container: Any, stream: Any) -> Iterable[tuple[int, Any, float]]:
+    t0 = None
+    t = 0.0
+    for i, frame in enumerate(container.decode(stream)):
+        if frame.time is None:
+            t = t + 1 / 30 if i else 0.0
+        else:
+            if t0 is None:
+                t0 = frame.time
+            t = frame.time - t0
+        yield i, frame, t
+
+
+def _merged_intervals(
+    intervals: list[tuple[float, float]], rate: float
+) -> Iterable[tuple[float, float]]:
+    """Avoid another seek for short gaps, and never duplicate predecessor frames."""
+    ordered = sorted(intervals)
+    start, stop = ordered[0]
+    for a, b in ordered[1:]:
+        if a > stop + max(1.0, 2 / rate):
+            yield start, stop
+            start, stop = a, b
+        else:
+            stop = max(stop, b)
+    yield start, stop
+
+
+def _measure_window(
+    container: Any,
+    stream: Any,
+    window: tuple[float, float],
+    rate: float,
+    gray_width: int,
+    flicker: bool,
+) -> dict:
+    start, stop = window
+    first = max(0, math.ceil((start - 1e-6) * rate) - 1)
+    last = min(stream.frames, math.ceil((stop - 1e-6) * rate))
+    if first >= last:
+        raise ValueError("window outside stream")
+    if first:
+        container.seek(int(first / rate * 1_000_000), backward=True)
+
+    def selected() -> Iterable[tuple[int, Any, float]]:
+        expected = first
+        for frame in container.decode(stream):
+            pts = frame.time
+            if pts is None or not math.isfinite(pts):
+                raise ValueError("missing PTS")
+            idx = round(pts * rate)
+            if idx < first and expected == first:
+                continue
+            if idx != expected or abs(pts * rate - idx) > 1e-5:
+                raise ValueError("irregular frame grid")
+            yield idx, frame, pts
+            expected += 1
+            if expected == last:
+                return
+        raise ValueError("short decode")
+
+    return _measure_frames(selected(), gray_width, flicker)
+
+
+def _measure_frames(
+    frames: Iterable[tuple[int, Any, float]], gray_width: int, flicker: bool
+) -> dict:
     out: dict = {
         "t": [],
         "mean": [],
@@ -1221,64 +1318,48 @@ def _decode_content_measures(
         "lap": [],
         "lap99": [],
     }
-    try:
-        container = av.open(str(path))
-    except Exception:
-        return None
     if flicker:
         out.update(flicker_t=[], flicker_luma=[])
-    with container:
-        stream = container.streams.video[0]
-        prev16: np.ndarray | None = None
-        prev_id: np.ndarray | None = None
-        t0 = None
-        for i, fr in enumerate(container.decode(stream)):
-            pts = fr.time
-            if pts is None:
-                t = out["t"][-1] + 1 / 30 if out["t"] else 0.0
-            else:
-                t0 = pts if t0 is None else t0
-                t = pts - t0
-            aw = max(16, min(gray_width, fr.width - fr.width % 2))
-            h2 = max(2, int(round(fr.height * aw / fr.width / 2) * 2))
-            g = fr.reformat(width=aw, height=h2, format="gray").to_ndarray()
-            g16 = g.astype(np.int16)
-            if flicker:
-                out["flicker_t"].append(t if pts is not None else float("nan"))
-                out["flicker_luma"].append(quadrant_means(g))
-            out["t"].append(t)
-            out["mean"].append(float(g.mean()))
-            out["std"].append(float(g.std()))
-            out["dark"].append(float((g < BLACK_DARK_LEVEL).mean()))
-            if prev16 is not None:
-                out["mad"].append(float(np.abs(g16 - prev16).mean() / 255))
-            else:
-                out["mad"].append(float("nan"))
-            if prev_id is not None and prev_id.shape == g.shape:
-                dif = np.abs(g16 - prev_id)
-                out["ident"].append(bool(np.count_nonzero(dif > 2) <= 0.0005 * g.size))
-                out["exact"].append(bool(not dif.any()))
-            else:
-                out["ident"].append(False)
-                out["exact"].append(False)
-            if i % BLUR_EVERY == 0:
-                f = g.astype(np.float32)
-                lap = (
-                    np.roll(f, 1, 0)
-                    + np.roll(f, -1, 0)
-                    + np.roll(f, 1, 1)
-                    + np.roll(f, -1, 1)
-                    - 4 * f
-                )
-                core = lap[1:-1, 1:-1]
-                out["lap_t"].append(t)
-                out["lap"].append(float(core.var()))
-                # p99 of |Laplacian|: an in-focus frame keeps sharp edges even when
-                # the scene is mostly flat (close-up against a plain surface), so
-                # p99 stays ≥~75; a defocused lens has NO edge anywhere and p99
-                # collapses to the sensor-noise floor (~10 on our 64-px grayscale)
-                out["lap99"].append(float(np.percentile(np.abs(core), 99)))
-            prev16, prev_id = g16, g
+    prev16: np.ndarray | None = None
+    prev_id: np.ndarray | None = None
+    for i, fr, t in frames:
+        pts = fr.time
+        aw = max(16, min(gray_width, fr.width - fr.width % 2))
+        h2 = max(2, int(round(fr.height * aw / fr.width / 2) * 2))
+        g = fr.reformat(width=aw, height=h2, format="gray").to_ndarray()
+        g16 = g.astype(np.int16)
+        if flicker:
+            out["flicker_t"].append(t if pts is not None else float("nan"))
+            out["flicker_luma"].append(quadrant_means(g))
+        out["t"].append(t)
+        out["mean"].append(float(g.mean()))
+        out["std"].append(float(g.std()))
+        out["dark"].append(float((g < BLACK_DARK_LEVEL).mean()))
+        if prev16 is not None:
+            out["mad"].append(float(np.abs(g16 - prev16).mean() / 255))
+        else:
+            out["mad"].append(float("nan"))
+        if prev_id is not None and prev_id.shape == g.shape:
+            dif = np.abs(g16 - prev_id)
+            out["ident"].append(bool(np.count_nonzero(dif > 2) <= 0.0005 * g.size))
+            out["exact"].append(bool(not dif.any()))
+        else:
+            out["ident"].append(False)
+            out["exact"].append(False)
+        if i % BLUR_EVERY == 0:
+            f = g.astype(np.float32)
+            lap = (
+                np.roll(f, 1, 0) + np.roll(f, -1, 0) + np.roll(f, 1, 1) + np.roll(f, -1, 1) - 4 * f
+            )
+            core = lap[1:-1, 1:-1]
+            out["lap_t"].append(t)
+            out["lap"].append(float(core.var()))
+            # p99 of |Laplacian|: an in-focus frame keeps sharp edges even when
+            # the scene is mostly flat (close-up against a plain surface), so
+            # p99 stays ≥~75; a defocused lens has NO edge anywhere and p99
+            # collapses to the sensor-noise floor (~10 on our 64-px grayscale)
+            out["lap99"].append(float(np.percentile(np.abs(core), 99)))
+        prev16, prev_id = g16, g
     return out
 
 
@@ -1427,7 +1508,13 @@ def _video_segments(
     return out
 
 
-def check_video_content(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
+def check_video_content(
+    snap: DatasetSnapshot,
+    cfg: dict | None = None,
+    *,
+    cache_dir: Path | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> CheckResult:
     """Scan decoded video for content defects and optional flicker warnings.
 
     Disabled by default because this check decodes every frame it scans.
@@ -1447,23 +1534,36 @@ def check_video_content(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
     if not keys:
         return _ok("video_content", "no video streams declared")
     try:
-        import av  # noqa: F401 — same capability gate as the other video checks
+        import av
     except ImportError:
         return _skip("video_content", "PyAV not installed (pip install av)")
 
     # decode-heavy work follows the --max-episodes sample; the absolute
     # blur floor makes per-camera baselines unnecessary (see _content_problems)
-    ep_indices = set(snap.frames) if snap.frames else None
+    ep_indices = (
+        snap.sampled_ids
+        if snap.sampled_ids is not None
+        else (set(snap.frames) if snap.frames else None)
+    )
     try:
         segs = _video_segments(snap, keys, ep_indices)
     except OSError as exc:
         return _video_storage_failure("video_content", exc)
     if not segs:
         return _skip("video_content", "no present video segments to decode")
+    if cache_dir is not None:
+        from tailor.video_cache import cached_measures, validate_directory
+
+        validate_directory(cache_dir, snap.root)
     scan_flicker = cfg.get("flicker_enabled", False)
     # Group only the segment descriptors. Release pixel measurements after
     # the final episode in a shard instead of retaining every video in RAM.
     segs.sort(key=lambda segment: segment[3])
+    decode_windows: dict[Path, list[tuple[float, float]]] = {}
+    if snap.sampled_ids is not None:
+        for _, _, _, file, start, end in segs:
+            if start is not None and end is not None:
+                decode_windows.setdefault(file, []).append((start, end))
     current: Path | None = None
     m: dict | Exception | None = None
     problems: list[str] = []
@@ -1483,7 +1583,30 @@ def check_video_content(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
         }
         if path != current:
             current = path
-            m = _safe_probe(partial(_decode_content_measures, flicker=scan_flicker), path)
+            intervals = decode_windows.get(path)
+            decode = partial(_decode_content_measures, flicker=scan_flicker, intervals=intervals)
+            if cache_dir is None:
+                m = _safe_probe(decode, path)
+            else:
+                variant = (
+                    av.__version__,
+                    av.library_versions,
+                    np.__version__,
+                    BLUR_EVERY,
+                    BLACK_DARK_LEVEL,
+                    scan_flicker,
+                    intervals,
+                )
+                m = _safe_probe(
+                    partial(
+                        cached_measures,
+                        directory=cache_dir,
+                        variant=variant,
+                        decode=decode,
+                        progress=on_progress,
+                    ),
+                    path,
+                )
             if isinstance(m, dict) and any(b1 < a1 for a1, b1 in pairwise(m["t"])):
                 m = ValueError("nonmonotonic presentation timestamps")
         if m is None or isinstance(m, Exception) or not m["t"]:
@@ -2007,6 +2130,7 @@ def run_all(
     profile: dict | None = None,
     *,
     on_progress: Callable[[str], None] | None = None,
+    cache_dir: Path | None = None,
 ) -> list[CheckResult]:
     """Run every expectation; profile remaps severities per check.
 
@@ -2027,6 +2151,8 @@ def run_all(
             on_progress(f"Checking {name}")
         if fn is check_video_files:
             r = check_video_files(snap, cfg, on_progress=on_progress)
+        elif fn is check_video_content and cache_dir is not None:
+            r = check_video_content(snap, cfg, cache_dir=cache_dir, on_progress=on_progress)
         else:
             r = fn(snap, cfg)
         results.append(CheckResult(r.name, remap(r.status, cfg), r.message, r.details))

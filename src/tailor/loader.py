@@ -31,6 +31,7 @@ def load_snapshot(
     sample: str = "first",
     *,
     metadata_only: bool = False,
+    episode_ids: set[int] | None = None,
 ) -> DatasetSnapshot:
     """Read metadata and sample per-episode frames for a LeRobot dataset.
 
@@ -39,6 +40,11 @@ def load_snapshot(
     site — the real-dataset defect this suite found first lived in the last
     episode).
     """
+    if episode_ids is not None:
+        if not episode_ids or any(type(idx) is not int or idx < 0 for idx in episode_ids):
+            raise ValueError("expected one or more nonnegative episode IDs")
+        if max_episodes is not None or metadata_only:
+            raise ValueError("--episodes cannot be combined with --max-episodes or --metadata-only")
     if max_episodes is not None and max_episodes < 1:
         raise ValueError("max_episodes must be positive")
     if sample not in ("first", "last"):
@@ -76,13 +82,19 @@ def load_snapshot(
             seen.add(idx)
         if snap.episodes and version == "v3.0":
             snap.episodes.sort(key=lambda r: r["episode_index"])
-    if snap.episodes and not metadata_only:
-        if max_episodes is None:
+    if snap.episodes is not None and not metadata_only:
+        if episode_ids is not None:
+            if missing := episode_ids - seen:
+                raise ValueError(f"unknown episode IDs: {sorted(missing)}")
+            episodes = [ep for ep in snap.episodes if ep["episode_index"] in episode_ids]
+        elif max_episodes is None:
             episodes = snap.episodes
         elif sample == "last":
             episodes = snap.episodes[-max_episodes:]
         else:
             episodes = snap.episodes[:max_episodes]
+        if len(episodes) < len(snap.episodes):
+            snap.sampled_ids = {ep["episode_index"] for ep in episodes}
         if version == "v3.0":
             _load_v3_frames(snap, episodes)
         else:
@@ -224,8 +236,18 @@ def _load_v3_frames(snap: DatasetSnapshot, episodes: list[dict]) -> None:
         if not path.is_file():
             continue  # the file-existence check names missing shards
         relative = str(path.relative_to(snap.root))
+        declared = declared_by_shard[path]
+        partial = wanted != declared
         try:
-            df = pd.read_parquet(path)
+            # Check the entire index even on a sample. Filtering first would
+            # hide swapped shards, missing episodes and out-of-order rows.
+            if partial:
+                import pyarrow.parquet as pq
+
+                with pq.ParquetFile(path) as parquet:
+                    df = parquet.read(columns=["episode_index"]).to_pandas()
+            else:
+                df = pd.read_parquet(path)
         except Exception:
             snap.frame_errors[relative] = "unreadable Parquet"
             continue
@@ -237,7 +259,6 @@ def _load_v3_frames(snap: DatasetSnapshot, episodes: list[dict]) -> None:
             snap.frame_errors[relative] = "episode_index column must contain integers"
             continue
         found = set(episode_indices.unique())
-        declared = declared_by_shard[path]
         if missing := sorted(declared - found):
             snap.frame_errors[relative] = (
                 f"missing rows for {len(missing)} declared episode(s): {missing[:10]}"
@@ -249,6 +270,16 @@ def _load_v3_frames(snap: DatasetSnapshot, episodes: list[dict]) -> None:
         elif not episode_indices.is_monotonic_increasing:
             snap.frame_errors[relative] = "episode order in Parquet does not match metadata"
 
+        if partial:
+            try:
+                # Arrow prunes row groups and filters before pandas materializes
+                # the nested sensor/action vectors as Python objects.
+                df = pd.read_parquet(
+                    path, engine="pyarrow", filters=[("episode_index", "in", sorted(wanted))]
+                )
+            except Exception:
+                snap.frame_errors[relative] = "unreadable sampled Parquet rows"
+                continue
         for key, rows in df.groupby("episode_index"):
             if key in wanted:
                 idx = int(cast("int", key))

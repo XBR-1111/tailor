@@ -92,6 +92,14 @@ metadata and video checks still run. `--fail-on-skip` exits 3 when any check
 was skipped. `--io-timeout SECONDS` sets a deadline for the entire check,
 including input loading, and exits 124 if the deadline expires.
 
+Revisit specific episodes and reuse deep video measurements across runs.
+Keep the cache outside the dataset. Review thresholds can change between runs.
+See [the CLI reference](docs/cli.md#check) for sampling limits.
+
+```bash
+tailor check ./dataset --episodes 0,17,37 -p examples/video-review.yaml --cache-dir ./review-cache
+```
+
 ## Filter — the Cut stage
 
 `tailor filter` rewrites a dataset without the episodes you don't want, using

@@ -13,7 +13,7 @@ from pathlib import Path
 import typer
 
 
-def supervise_check(args: list[str], timeout: int) -> int | None:
+def supervise_check(args: list[str], timeout: int, *, module: str = "tailor.cli") -> int | None:
     """Relay worker output and return None if the overall deadline expires."""
     # A worker stuck in the kernel can keep inherited pipes open after it is
     # killed. Spool to temporary files so neither this process nor its
@@ -30,7 +30,7 @@ def supervise_check(args: list[str], timeout: int) -> int | None:
             deadline = time.monotonic() + timeout
             separate_session = os.name == "posix"
             process = subprocess.Popen(
-                [sys.executable, "-u", "-m", "tailor.cli", *args],
+                [sys.executable, "-u", "-m", module, *args],
                 stdin=subprocess.DEVNULL,
                 stdout=child_stdout,
                 stderr=child_stderr,

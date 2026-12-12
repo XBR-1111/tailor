@@ -91,6 +91,14 @@ episode 的 Parquet 帧数据，默认从尾部取样（`--sample last`）。全
 使用 `--fail-on-skip` 时，有跳过的检查会以 3 退出。
 `--io-timeout SECONDS` 设置整次检查的时限，包含输入加载，超时以 124 退出。
 
+复查指定轨迹时，可以直接列出编号。下面的命令只对第 0、17、37 条轨迹做深度视频检查，
+仍会检查全局元数据、视频文件和视频流。把缓存放在数据集外，再次运行时可以复用视频测量值。
+修改判定阈值后，Tailor 会用新阈值重新判断。详见 [命令说明](docs/cli.md#check)。
+
+```bash
+tailor check ./dataset --episodes 0,17,37 -p examples/video-review.yaml --cache-dir ./review-cache
+```
+
 ## Filter——Cut（裁剪）工序
 
 `tailor filter` 用 lerobot 官方 `delete_episodes` 引擎重写数据集、剔除不要的

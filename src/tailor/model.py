@@ -65,6 +65,7 @@ class DatasetSnapshot:
     )
     metadata_only: bool = False
     metadata_error: str | None = None
+    sampled_ids: set[int] | None = None
     frame_errors: dict[str, str] = field(default_factory=dict)
 
     @property

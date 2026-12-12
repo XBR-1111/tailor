@@ -102,7 +102,7 @@ Only the checks below have tunable parameters. The other checks accept
 | `video_content` | `flicker_min_hz` | `3.0` | lowest observable flicker frequency, in Hz | lower for slower cycles and increase the window to capture at least four cycles |
 | `video_content` | `flicker_min_rms` | `4.0` | minimum RMS brightness variation in 8-bit grayscale levels (0–255) | raise to flag only more visible changes |
 | `video_content` | `flicker_window_s` | `2.0` | target length of overlapping analysis windows, in seconds | shorten to localize bursts or lengthen for slower cycles |
-| `video_sync` | `tolerance` | `0.05` | cross-camera from/to timestamp drift (seconds) per episode | raise to 0.1 for stereo rigs without hardware sync |
+| `video_sync` | `tolerance` | `0.05` | maximum camera duration spread (seconds) per episode | calibrate against expected frame durations |
 
 ### Training
 
@@ -120,7 +120,7 @@ finite numbers.
 ## Recipes
 
 **Strict delivery gate** requires v3.0 and at least 100 frames per episode.
-It enables the deep video scan and treats camera drift and duplicates as
+It enables the deep video scan and treats unequal camera durations and duplicates as
 failures.
 
 ```yaml

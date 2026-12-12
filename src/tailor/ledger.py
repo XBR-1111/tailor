@@ -122,6 +122,12 @@ def render_ledger(events: list[dict]) -> str:
                     f"  reencode  {video['codec']} CRF {video['crf']}, "
                     f"{video['files']} video(s), {video['frames']} frames"
                 )
+        elif ev.get("op") == "relink":
+            for change in ev["changes"]:
+                lines.append(
+                    f"{ts}  relink  ep {change['episode']}  {change['old_video']} "
+                    f"-> {change['new_video']} {change['new_span_s']} s"
+                )
         elif ev.get("op") == "clean":
             what = ev.get("rewrote", [])
             parts = []

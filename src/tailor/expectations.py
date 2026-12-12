@@ -855,6 +855,7 @@ def _check_video_files(
         # same shard. Overlap means one video span claims to belong to two
         # episodes — never legal. A gap inside a shard is only a warning:
         # deletions legally leave unreferenced spans inside a shared file.
+        orphans: dict[str, list[str]] = {}
         referenced: dict[str, set[tuple[int, int]]] = {key: set() for key in keys}
         spans: dict[tuple[str, int, int], list[tuple[float, float]]] = {}
         problems: list[str] = []
@@ -889,6 +890,7 @@ def _check_video_files(
                         problems.append(f"{key}: {shard} (unparsable name)")
                         continue
                     if (c, f) not in referenced[key]:
+                        orphans.setdefault(key, []).append(str(shard))
                         problems.append(f"{key}: orphan shard {shard}")
         overlaps: list[str] = []
         gaps: list[str] = []
@@ -909,6 +911,7 @@ def _check_video_files(
                 "video_files",
                 f"{len(problems) + len(overlaps)} video shard pointer problem(s)",
                 problems=(problems + overlaps)[:20],
+                **({"orphans": orphans} if orphans else {}),
                 gaps=gaps[:20],
             )
         if gaps:
@@ -1005,6 +1008,7 @@ def check_video_streams(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
 
     problems: list[str] = []
     out_of_range_episodes: set[int] = set()
+    outside: list[dict] = []
     from concurrent.futures import ThreadPoolExecutor
 
     workers = min(4, os.cpu_count() or 1)
@@ -1038,6 +1042,16 @@ def check_video_streams(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
                     )
                     if type(idx) is int and idx >= 0:
                         out_of_range_episodes.add(idx)
+                        outside.append(
+                            {
+                                "episode": idx,
+                                "camera": key,
+                                "video": str(_path.relative_to(snap.root)),
+                                "start_s": span[0],
+                                "end_s": span[1],
+                                "duration_s": timeline_end,
+                            }
+                        )
         if len(shape) >= 2 and (h, w) != (shape[0], shape[1]):
             problems.append(f"{key} {label}: {w}x{h} vs declared {shape[1]}x{shape[0]}")
         # declared fps (info.json features) vs container fps: a silent unit
@@ -1066,6 +1080,7 @@ def check_video_streams(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
         # A container-wide error alone cannot identify which episodes to remove.
         if out_of_range_episodes:
             details["episodes"] = sorted(out_of_range_episodes)
+            details["outside_video"] = outside
         return _fail("video_streams", f"{len(problems)} stream problem(s)", **details)
     return _ok("video_streams", f"{len(keys)} stream(s) probed")
 
@@ -1912,13 +1927,7 @@ def check_splits(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
 
 
 def check_video_sync(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    """Cross-camera time alignment (v3.0 metadata level).
-
-    v3 episodes carry per-video-key from/to timestamps; stereo rigs that
-    drifted (no hardware sync) show up as differing spans across keys.
-    v2.x cuts one video per episode with no per-camera timestamps in
-    metadata — nothing to compare without decoding, so SKIP.
-    """
+    """Compare camera coverage durations. File-local offsets have independent origins."""
     cfg = cfg or {}
     if snap.info is None or snap.episodes is None:
         return _skip("video_sync", "info.json or episode metadata unreadable")
@@ -1944,20 +1953,19 @@ def check_video_sync(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRes
             spans[key] = span
         if len(spans) < 2:
             continue
-        starts = [v[0] for v in spans.values()]
-        ends = [v[1] for v in spans.values()]
-        spread = max(max(starts) - min(starts), max(ends) - min(ends))
+        durations = [end - start for start, end in spans.values()]
+        spread = max(durations) - min(durations)
         if spread > tolerance:
-            problems.append((idx, f"camera spans drift {spread:.3f}s > {tolerance:.3f}s"))
+            problems.append((idx, f"camera duration spread {spread:.3f}s > {tolerance:.3f}s"))
     if problems:
         episodes = sorted({p[0] for p in problems if isinstance(p[0], int)})
         return _warn(
             "video_sync",
-            f"{len(episodes)} episode(s) with missing, invalid, or misaligned camera timestamps",
+            f"{len(episodes)} episode(s) with missing, invalid, or unequal camera durations",
             problems=problems[:10],
             episodes=episodes,
         )
-    return _ok("video_sync", f"{len(keys)} cameras aligned within {tolerance:.3f}s")
+    return _ok("video_sync", f"{len(keys)} camera durations agree within {tolerance:.3f}s")
 
 
 # Registry order is the report order.
@@ -2022,4 +2030,21 @@ def run_all(
         else:
             r = fn(snap, cfg)
         results.append(CheckResult(r.name, remap(r.status, cfg), r.message, r.details))
+    # Surface a read-only next step using existing observations. Candidate
+    # verification remains opt-in so a normal check never decodes an orphan.
+    by_name = {r.name: r for r in results}
+    if snap.episodes and "video_files" in by_name and "video_streams" in by_name:
+        orphan_map = by_name["video_files"].details.get("orphans", {})
+        streams = by_name["video_streams"]
+        for issue in streams.details.get("outside_video", []):
+            if (
+                issue["episode"] == snap.episodes[-1].get("episode_index")
+                and len(orphan_map.get(issue["camera"], [])) == 1
+                and math.isclose(issue["start_s"], issue["duration_s"], abs_tol=1e-6)
+            ):
+                streams.message += (
+                    f". Before dropping ep {issue['episode']}, preview with tailor relink"
+                )
+                streams.details["suggestion"] = "relink"
+                break
     return results

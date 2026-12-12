@@ -189,13 +189,30 @@ v3 shards are decoded once; each episode is judged on its metadata timestamp
 segment. Segments that select no decoded frames fail. Reproduce:
 `--corrupt video-freeze` (12 repeated frames mid-episode).
 
-**`video_sync`** — v3 metadata: per-camera `from_timestamp`/`to_timestamp`
-for one episode agree within `tolerance` seconds. v2.x has no per-camera
+**`video_sync`** compares per-camera episode durations in v3 metadata.
+Each duration is `to_timestamp - from_timestamp`. A difference above
+`tolerance` seconds warns. Camera files can roll over at different times, so
+the file-local start offsets have no common origin. Equal durations cannot
+rule out a constant offset. v2.x has no per-camera
 timestamps in metadata, so this check SKIPs there — the v2 substitutes are
 `video_streams` frame-count accounting and the deep `video_content` scan.
 Use `tailor sync` with matched events to test timing beyond metadata boundaries. Reproduce: `--corrupt video-desync`
 (second camera's `to_timestamp` drifts 0.3 s in episode 1; the video file
 itself stays well-formed so only this check fires).
+
+### Detached video fixture
+
+Use a new path. The fixture generator replaces an existing directory.
+
+```bash
+python scripts/make_fixture.py ./source --format v3.0 --corrupt video-detached
+tailor relink ./source
+tailor inspect ./source --episode 2 --candidate --html proposed.html
+```
+
+The final episode spans 4–6 seconds but the first file ends at 4 seconds.
+The next file contains the missing two seconds. See [relink](cli.md#relink)
+for the output procedure.
 
 ## Portability
 

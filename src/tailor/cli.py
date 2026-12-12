@@ -679,5 +679,69 @@ def batch(
             raise typer.Exit(code)
 
 
+@app.command()
+def relink(
+    path: Path = typer.Argument(..., help="Local LeRobot v3.0 directory."),
+    output: Path | None = typer.Option(None, "--output", "-o"),
+    apply: bool = typer.Option(False, "--apply", help="Publish a rechecked copy."),
+    profile: Path | None = typer.Option(None, "--profile", "-p", help="Additional output checks."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Find a final episode pointing beyond its video and verify a unique next shard."""
+    from tailor.profile import ProfileError, load_profile
+    from tailor.relink import relink as run_relink
+
+    try:
+        config = load_profile(profile) if profile else None
+        report = run_relink(path, output, apply=apply, profile=config)
+    except (ValueError, OSError, ProfileError) as exc:
+        if json_output:
+            typer.echo(json.dumps({"status": "blocked", "error": str(exc)}))
+        else:
+            typer.echo(f"relink: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    if json_output:
+        typer.echo(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        typer.echo(report["status"].upper())
+        for change in report["changes"]:
+            typer.echo(
+                f"ep {change['episode']}  {change['old_video']} {change['old_span_s']} -> "
+                f"{change['new_video']} {change['new_span_s']} ({change['frames']} frames)"
+            )
+        if report["changes"]:
+            typer.echo(report["notice"])
+        for check in report.get("checks", []):
+            if check["status"] in ("FAIL", "WARN"):
+                typer.echo(f"{check['status']} {check['name']}: {check['message']}")
+        if "output" in report:
+            typer.echo(f"output: {report['output']}")
+    if report["status"] in ("rejected", "no_match"):
+        raise typer.Exit(1)
+
+
+@app.command()
+def inspect(
+    path: Path = typer.Argument(..., help="Local dataset directory."),
+    episode: int = typer.Option(..., "--episode", min=0),
+    html: Path = typer.Option(..., "--html", help="New standalone HTML file outside the dataset."),
+    samples: int = typer.Option(7, "--samples", min=2, max=60),
+    candidate: bool = typer.Option(False, "--candidate", help="Preview proposed relink pointers."),
+) -> None:
+    """Compare camera frames alongside recorded state and action rows."""
+    from tailor.inspector import inspect_episode
+
+    try:
+        if html.resolve().is_relative_to(path.resolve()) or html.suffix.lower() != ".html":
+            raise ValueError("choose an .html file outside the dataset")
+        page = inspect_episode(path, episode, samples, candidate)
+        with html.open("x", encoding="utf-8") as file:
+            file.write(page)
+    except (ValueError, OSError) as exc:
+        typer.echo(f"inspect: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    typer.echo(f"Episode {episode}: {html}")
+
+
 if __name__ == "__main__":
     app()

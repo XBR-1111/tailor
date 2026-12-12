@@ -57,6 +57,7 @@ CORRUPTIONS = (
     "index-mislabel",  # episode 1 index column restarts at 0 instead of the global offset
     "duplicate-episode",  # episode 2 copies episode 0's state/action trajectories
     "portability-junk",  # stray debug.log in data/ + top-level notes.txt
+    "video-detached",  # v3: final episode occupies a separate unreferenced file
     "video-desync",  # v3 only: second camera's to_timestamp drifts 0.3s in ep 1
     "orphan-shard",  # v3 only: unreferenced file-001 copies (data + video) on disk
     "video-freeze-suffix",  # tail stall: recorder holds ~1.1s after success
@@ -343,6 +344,9 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
         vdir = out / "videos" / VIDEO_KEY / "chunk-000"
         vdir.mkdir(parents=True, exist_ok=True)
         short = 5 if corrupt == "video-mismatch" else 0
+        if corrupt == "video-detached":
+            short = EP_LENGTH
+            encode(vdir / "file-001.mp4", EP_LENGTH)
         # 30 black frames > head_frames(24): the shard's head window is black
         black = 30 if corrupt == "video-blackout" else 0
         rate = FPS // 2 if corrupt == "video-fps" else FPS
@@ -488,6 +492,8 @@ def main() -> None:
     parser.add_argument("--episodes", type=int, default=3, help="episode count (default 3)")
     parser.add_argument("--frames", type=int, default=20, help="frames per episode (default 20)")
     args = parser.parse_args()
+    if args.corrupt == "video-detached" and (args.format != "v3.0" or args.episodes < 2):
+        parser.error("video-detached requires v3.0 and at least 2 episodes")
     set_scale(args.episodes, args.frames)
     if args.out.exists():
         shutil.rmtree(args.out)

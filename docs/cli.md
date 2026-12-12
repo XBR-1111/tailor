@@ -1,6 +1,8 @@
 # CLI reference
 
 ```
+tailor inspect PATH      compare sampled camera views with episode rows
+tailor relink PATH       verify an unreferenced final video shard
 tailor batch PATH...     check a list of local datasets
 tailor sync EVENTS.csv   compare matched physical-event timestamps
 tailor check PATH        run the acceptance suite (read-only)
@@ -93,6 +95,60 @@ Browser support for seeking varies. Times shown in the table are relative to the
 For a shared shard, add `video_offset_s` to get the file position. The report includes
 local paths. Keep it private if those are sensitive. A suspect flicker span alone
 does not automatically select a trajectory for removal.
+
+## inspect
+
+```bash
+tailor inspect ./source --episode 37 --samples 7 --html episode.html
+```
+
+For a local v2.x or v3 dataset, select an episode by its recorded ID. The
+standalone HTML embeds JPEG thumbnails and any available `timestamp`,
+`observation.state` and `action` fields for each sampled frame index. The
+report contains dataset content. Use a new file outside the source tree.
+
+The default is seven samples. Choose 2–60 with `--samples`. Short episodes
+can have fewer distinct indices. The nominal time is frame index divided
+by the dataset FPS. Each camera uses its own file-local origin. A frame
+outside the declared interval or more than half a frame from the requested
+time appears as unavailable. Unavailable video can still be reviewed against
+the recorded rows. This is an inspection page, not a pass/fail test.
+
+## relink
+
+```bash
+tailor relink ./source --json
+tailor inspect ./source --episode 37 --candidate --html proposed.html
+tailor relink ./source --apply -o ./recovered -p examples/video-review.yaml
+tailor diff ./source ./recovered --json
+```
+
+If the final v3 episode starts exactly where a video ends, a writer may have
+continued into a new file without updating the pointer. `check` suggests
+`relink` when that camera also has a single orphan. The suggestion uses
+metadata only. Preview with `relink` to decode the candidate and compute
+its SHA-256 digest. Compare the proposed frames against another view or
+an independent recording before applying. Matching length, timestamps and
+dimensions do not establish that a clip belongs to an episode.
+
+The command only considers a complete final episode in the next numbered
+MP4 within the same camera and chunk. It requires a single unreferenced
+candidate with the expected resolution, FPS, number of decoded frames and
+zero-based cadence. Ambiguous files, partial overlaps and symlinks are
+refused. A preview never writes the dataset. Applying requires a new
+`--output` directory outside the input. Allow space for one complete copy.
+
+Tailor revalidates the copied candidate, updates the final row's file index and
+file-local time bounds, checks the Parquet round trip, then runs acceptance
+with the optional `--profile`. File, stream, data and global index checks must
+pass. An unsuccessful recheck discards the staged copy. The ledger stores the
+old and new pointers, candidate hash and metadata hashes. Videos and frame
+tables are copied without re-encoding. Exit codes are 0 for a plan or an
+accepted output, 1 for no matching defect or a rejected recheck, and 2 for
+invalid inputs or a blocked repair. An expected pointer change gives `diff`
+exit code 1.
+
+See [detached video fixture](checks.md#detached-video-fixture) for a synthetic example.
 
 ## batch
 

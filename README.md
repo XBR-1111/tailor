@@ -35,6 +35,14 @@ The synchronization example uses synthetic events and an illustrative tolerance.
 See the [recipe example](examples/prepare.yaml) for staged numeric repairs and
 optional H.264 encoding, and the [CLI reference](docs/cli.md) for constraints.
 
+### Review a final episode before dropping it
+
+Use `uv run tailor relink ./source` to check a detached last video shard.
+Compare camera views and frame data with
+`uv run tailor inspect ./source --episode 37 --candidate --html proposed.html`.
+Replace 37 with your episode ID. See [relink](docs/cli.md#relink) for how to
+create and validate a repaired copy after reviewing the content.
+
 ## Quickstart
 
 ```bash
@@ -253,7 +261,7 @@ expected under `--max-episodes`), plus the SKIP-is-not-a-pass trap.
 | video_streams | undecodable video; frame count vs episode lengths; resolution vs declared shape; container fps vs declared fps; header duration vs decodable content (truncated recordings); rotation metadata; interlaced streams |
 | video_black | black openings/closings — lens cap left on, camera that never started (decodes only the first/last frames of each file) |
 | video_content | **deep scan, OFF by default**: full decode per video, flags frozen frames (double threshold: near-identical run + ≥25% bit-exact), mid-file black, covered lens, over-exposure, persistent blur (Laplacian vs dataset baseline, motion excluded). Enable with `video_content: {enabled: true}` in a profile. Add `flicker_enabled: true` to flag periodic whole-frame brightness changes |
-| video_sync | cross-camera from/to timestamp drift in one episode (v3.0 metadata; stereo rigs without hardware sync) |
+| video_sync | cross-camera episode duration spread in v3 metadata, independent of file-local start offsets |
 | zero_variance | dims that never move (std < eps): normalization would divide by zero |
 | schema_consistency | column sets/dtypes drifting across episodes |
 | index_column | global frame offsets and v3 episode windows |

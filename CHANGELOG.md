@@ -7,6 +7,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `inspect` builds offline multi-camera contact sheets with recorded frame values.
+- `relink` previews and verifies a detached final v3 video shard, then optionally
+  writes a rechecked copy with an audit record.
 - Batch checks with isolated workers and per-dataset deadlines.
 - Matched-event CSV timing diagnostics with offsets and estimated clock drift.
 - Optional video flicker warnings, structured video spans and local HTML review.
@@ -25,6 +28,8 @@ All notable changes to this project are documented here. The format follows
   deadline for the whole check, including input loading, and exits 124 on timeout.
 
 ### Fixed
+- `video_sync` compares coverage durations across camera files whose time origins
+  may differ. Use matched events to measure physical synchronization.
 - Video file checks enumerate directories in batches and reuse lookups for
   shared shards, reducing file metadata queries on network storage.
 - `nan_inf` detects non-finite values in declared custom numeric columns.

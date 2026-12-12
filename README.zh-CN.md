@@ -37,6 +37,14 @@ uv run tailor sync examples/events.csv --reference ego --tolerance-ms 20
 重建时间戳会丢失原始采样间隔，重编码也可能降低画质。请按需删除相应配置。
 详见 [命令说明](docs/cli.md)。
 
+### 视频越界时先检查是否有未引用的文件
+
+如果最后一条轨迹指向视频结尾之外，先用 `uv run tailor relink ./source` 验证候选文件。
+再用 `uv run tailor inspect ./source --episode 37 --candidate --html proposed.html`
+对照各路相机画面和动作记录。将 37 换成实际轨迹编号。确认内容后，
+`uv run tailor relink ./source --apply -o ./recovered` 会在新副本中修正引用并复检。
+原始视频保持不变。详情见 [适用条件与复现示例](docs/cli.md#relink)。
+
 ## 快速上手
 
 ```bash
@@ -224,7 +232,7 @@ tailor check /data/dataset --profile my_requirements.yaml
 | video_streams | 视频不可解码；帧数与 episode 长度不符；分辨率与声明 shape 不符；容器 fps 与声明 fps 不符；头声明时长与可解码内容不符（录制中断）；旋转元数据；隔行扫描流 |
 | video_black | 开头/结尾黑屏——镜头盖没摘、相机没启动（每个文件只解码首尾少量帧） |
 | video_content | **深度扫描，默认关闭**：全解码每个视频，抓冻结帧（双门限：近似重复段 + ≥25% 位级相同）、中段黑屏、镜头遮挡、过曝、持续模糊（相对数据集 baseline 的 Laplacian，排除运动帧）。profile 里写 `video_content: {enabled: true}` 开启。加上 `flicker_enabled: true`，检查整帧周期性明暗变化 |
-| video_sync | 同一 episode 内多相机 from/to 时间戳漂移（v3.0 元数据级；无硬件同步的相机组） |
+| video_sync | 比较 v3 各相机同一条轨迹的片段时长，允许各分片有不同的时间原点 |
 | zero_variance | 永不变化的维度（std < eps）：归一化会除零 |
 | schema_consistency | 跨 episode 的列集/dtype 漂移 |
 | index_column | 核对全局帧编号及 v3 每条轨迹的起止行号 |

@@ -31,8 +31,12 @@ pip install lerobot-tailor
 tailor check /path/to/lerobot/dataset
 tailor check dataset.zip                # zip archive (wrapper dirs peeled)
 tailor check lerobot/unitreeh1_fold_clothes   # HF repo id: meta pre-check, no full download
-tailor check lerobot/... --full               # download everything, all 25 checks
+tailor check lerobot/... --full               # download everything, run enabled checks
 ```
+
+**For a quick preflight from this checkout**, run `uv run tailor check /path/to/dataset --metadata-only --json`.
+Omit `--metadata-only` to include frames and videos. On slow storage, add `--io-timeout 120`
+to set a two-minute deadline (exit 124). JSON reports include the scope and number of episodes loaded.
 
 ```
 ┏━━━━━━━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━━━┓
@@ -215,7 +219,7 @@ checks and nine benign-finding scenarios (a binary gripper dimension trips
 range-edge pegging in every episode by construction; sampled stats drift is
 expected under `--max-episodes`), plus the SKIP-is-not-a-pass trap.
 
-## The 25 acceptance checks
+## The 26 acceptance checks
 
 | check | catches |
 | --- | --- |
@@ -239,6 +243,7 @@ expected under `--max-episodes`), plus the SKIP-is-not-a-pass trap.
 | video_sync | cross-camera from/to timestamp drift in one episode (v3.0 metadata; stereo rigs without hardware sync) |
 | zero_variance | dims that never move (std < eps): normalization would divide by zero |
 | schema_consistency | column sets/dtypes drifting across episodes |
+| index_column | global frame offsets and v3 episode windows |
 | frame_continuity | dropped frames (row count vs declared length, frame_index holes) |
 | training_readiness | episodes shorter than your policy's chunk_size/horizon (configure to enable) |
 | portability | symlinks (break on transfer), stray files in data/, unexpected top-level entries |
@@ -276,18 +281,14 @@ moment a sampler touches the last episode.
 
 ## Performance
 
-The suite converts each episode column to a numpy array exactly once and
-shares it across checks (`DatasetSnapshot.col_array`), probes videos through
-container metadata (`nb_frames`) in a thread pool, and vectorizes the
-run-length scans. On a synthetic 150k-frame dataset (300 episodes x 500
-frames): checks stage 0.79s -> 0.22s vs v0.5, ~11x on the pure check
-computation — the end-to-end ratio is lower because loading PyAV (~0.16s,
-one-time per process) dominates what's left. Reproduce with
-`python scripts/bench.py`.
+Run `uv run python scripts/bench.py --dataset /path/to/dataset --repeat 5` in the repository.
+This reads a local dataset and reports median milliseconds after one warmup for loading,
+checks, their combined time, self-diff and provenance. Timings exclude interpreter startup.
+Compare frame counts and check statuses alongside times across revisions.
 
 ## Status
 
-v0.10.0: 25 acceptance checks (video depth included), `filter` / `clean` /
+26 acceptance checks (video depth included), `filter` / `clean` /
 provenance ledger, `diff` and `datasheet`, and the full reference docs under
 `docs/`. Roadmap, in priority order:
 

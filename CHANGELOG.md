@@ -7,6 +7,16 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Local `check --metadata-only` preflight and JSON scope with episode counts.
+- Repeatable local benchmarks with `scripts/bench.py --dataset PATH`.
+
+### Changed
+- Metadata commands and simple filter previews avoid reading frame tables.
+- Statistics merge incrementally. Timestamp detection reads only two columns.
+- Invalid profile thresholds and duplicate episode IDs fail before frame loading.
+- The video edge check follows the final keyframe through the end of the file
+  to catch black endings even across long keyframe intervals.
+- Dataset comparison reports missing videos and added or removed video pointers.
 - `tailor check` reports progress on stderr. `--io-timeout SECONDS` sets a
   deadline for the whole check, including input loading, and exits 124 on timeout.
 

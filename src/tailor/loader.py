@@ -8,12 +8,15 @@ episodes -> [{episode_index, length, task_index, ...}], tasks -> [{task_index}],
 frames -> {episode_index: DataFrame}. Expectations never branch on version.
 """
 
+from __future__ import annotations
+
 import json
 import logging
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
-import pandas as pd
+if TYPE_CHECKING:
+    import pandas as pd
 
 from tailor.model import DatasetSnapshot
 
@@ -36,6 +39,8 @@ def load_snapshot(
     site — the real-dataset defect this suite found first lived in the last
     episode).
     """
+    if max_episodes is not None and max_episodes < 1:
+        raise ValueError("max_episodes must be positive")
     if sample not in ("first", "last"):
         raise ValueError(f"sample must be 'first' or 'last', got {sample!r}")
     snap = DatasetSnapshot(root=root, metadata_only=metadata_only)
@@ -52,12 +57,25 @@ def load_snapshot(
 
     version = (snap.info or {}).get("codebase_version")
     if version == "v3.0":
-        snap.episodes = _load_v3_episodes(meta)
+        snap.episodes = _load_v3_episodes(meta, metadata_only=metadata_only)
         snap.tasks = _load_v3_tasks(meta)
     else:
         snap.episodes = _read_jsonl(meta / "episodes.jsonl")
         snap.tasks = _read_jsonl(meta / "tasks.jsonl")
 
+    if snap.episodes is not None:
+        seen: set[int] = set()
+        for ep in snap.episodes:
+            idx = ep.get("episode_index")
+            if type(idx) is not int or idx < 0 or idx in seen or type(ep.get("length")) is not int:
+                snap.metadata_error = (
+                    f"invalid or duplicate episode_index or invalid length: {idx!r}"
+                )
+                snap.episodes = None
+                break
+            seen.add(idx)
+        if snap.episodes and version == "v3.0":
+            snap.episodes.sort(key=lambda r: r["episode_index"])
     if snap.episodes and not metadata_only:
         if max_episodes is None:
             episodes = snap.episodes
@@ -99,31 +117,43 @@ def _read_jsonl(path: Path) -> list[dict] | None:
         for line in path.read_text().splitlines():
             line = line.strip()
             if line:
-                rows.append(json.loads(line))
-    except json.JSONDecodeError:
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    return None
+                rows.append(record)
+    except (OSError, ValueError):
         return None
     return rows
 
 
-def _load_v3_episodes(meta: Path) -> list[dict] | None:
+def _load_v3_episodes(meta: Path, *, metadata_only: bool = False) -> list[dict] | None:
+    import pyarrow.parquet as pq
+
     files = sorted(meta.glob("episodes/chunk-*/file-*.parquet"))
     if not files:
         return None
     rows = []
     for f in files:
         try:
-            for r in pd.read_parquet(f).to_dict("records"):
+            with pq.ParquetFile(f) as parquet:
+                # Preflight, diff and provenance never use per-episode statistics.
+                # Keep shard pointers and camera keys, including dotted column names.
+                columns = None
+                if metadata_only:
+                    columns = [
+                        name for name in parquet.schema_arrow.names if not name.startswith("stats/")
+                    ]
+                records = parquet.read(columns=columns).to_pylist()
+            for r in records:
                 tasks = r.get("tasks")
                 if tasks is None:
                     tasks = []
                 # v3 stores task TEXT per episode; only integer index lists
                 # yield a task_index — text lists leave None and the range
                 # check degrades to the total_tasks consistency check.
-                if hasattr(tasks, "tolist"):
-                    tasks = tasks.tolist()
                 r["task_index"] = (
-                    min(tasks)
-                    if isinstance(tasks, list) and tasks and all(isinstance(t, int) for t in tasks)
+                    (min(tasks) if min(tasks) < 0 else max(tasks))
+                    if isinstance(tasks, list) and tasks and all(type(t) is int for t in tasks)
                     else None
                 )
                 rows.append(r)
@@ -135,7 +165,6 @@ def _load_v3_episodes(meta: Path) -> list[dict] | None:
                 "v3 episodes parquet unreadable, ignoring %s (%s: %s)", f, type(exc).__name__, exc
             )
             return None
-    rows.sort(key=lambda r: r.get("episode_index", -1))
     return rows
 
 
@@ -144,7 +173,10 @@ def _load_v3_tasks(meta: Path) -> list[dict] | None:
     if not path.is_file():
         return None
     try:
-        return pd.read_parquet(path).to_dict("records")
+        import pyarrow.parquet as pq
+
+        with pq.ParquetFile(path) as parquet:
+            return parquet.read().to_pylist()
     except Exception:
         return None
 
@@ -156,6 +188,8 @@ def _episode_parquet_path(root: Path, episode_index: int) -> Path:
 
 def _read_v2_episode_frames(root: Path, episode_index: int) -> pd.DataFrame | None:
     """Read one v2 episode parquet; None means unreadable (corrupt or missing)."""
+    import pandas as pd
+
     try:
         return pd.read_parquet(_episode_parquet_path(root, episode_index))
     except Exception:
@@ -170,6 +204,8 @@ def _v3_episode_shard(root: Path, episode: dict) -> Path | None:
 
 
 def _load_v3_frames(snap: DatasetSnapshot, episodes: list[dict]) -> None:
+    import pandas as pd
+
     # LeRobot resolves each episode's declared shard. Looking for its rows in
     # other shards would hide a bad pointer from acceptance.
     wanted_by_shard: dict[Path, set[int]] = {}

@@ -65,7 +65,7 @@ def _acceptance_section(results: list[CheckResult]) -> list[str]:
 
 def build_datasheet(root: Path, results: list[CheckResult]) -> str:
     """Markdown datasheet for one dataset, given its check results."""
-    snap = load_snapshot(root)
+    snap = load_snapshot(root, metadata_only=True)
     info = snap.info or {}
     lines = [
         f"# Datasheet: {root.name}",

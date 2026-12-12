@@ -1,7 +1,7 @@
 """Version-to-version dataset diff: what changed between two deliveries.
 
 Compares meta-level artifacts only (info.json, episodes metadata, stats.json,
-video shard pointers and file sizes) — no parquet parsing, no decoding — so a
+video shard pointers and file sizes) — no frame Parquet parsing, no decoding — so a
 diff stays inside the same seconds-scale budget as check.
 
 Two deliveries of "the same" dataset differ in ways that matter downstream:
@@ -56,7 +56,9 @@ class DiffReport:
 
 def _summarize(root: Path) -> dict:
     """Meta-level facts of one version, without touching data files."""
-    snap = load_snapshot(root)
+    snap = load_snapshot(root, metadata_only=True)
+    if not snap.readable:
+        raise ValueError(f"dataset unreadable: {root}")
     info = snap.info or {}
     return {
         "snap": snap,
@@ -99,11 +101,13 @@ def _diff_episodes(old: dict, new: dict, out: DiffReport) -> None:
         ol, nl = oe[idx].get("length"), ne[idx].get("length")
         if ol != nl:
             out.length_changed.append(f"ep {idx}: length {ol} → {nl}")
-        for key in set(oe[idx]) & set(ne[idx]):
+        for key in sorted(set(oe[idx]) | set(ne[idx])):
             if not key.startswith("videos/"):
                 continue
-            if oe[idx][key] != ne[idx][key]:
-                out.video_repointed.append(f"ep {idx} {key}: {oe[idx][key]} → {ne[idx][key]}")
+            if key not in oe[idx] or key not in ne[idx] or oe[idx][key] != ne[idx][key]:
+                out.video_repointed.append(
+                    f"ep {idx} {key}: {oe[idx].get(key, 'missing')} → {ne[idx].get(key, 'missing')}"
+                )
 
 
 def _video_files(snap: Any) -> dict[tuple[str, str], Path]:
@@ -127,9 +131,12 @@ def _video_files(snap: Any) -> dict[tuple[str, str], Path]:
 
 def _diff_video_sizes(old: dict, new: dict, out: DiffReport) -> None:
     of, nf = _video_files(old["snap"]), _video_files(new["snap"])
+    for key in sorted(set(of) ^ set(nf)):
+        change = "added" if key in nf else "removed"
+        out.video_resized.append(f"{key[1]}: {change}")
     for key in sorted(set(of) & set(nf)):
         so, sn = of[key].stat().st_size, nf[key].stat().st_size
-        if so and abs(sn - so) / so > VIDEO_SIZE_TOL:
+        if abs(sn - so) > so * VIDEO_SIZE_TOL:
             out.video_resized.append(f"{key[1]}: {so} → {sn} bytes")
 
 

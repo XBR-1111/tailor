@@ -71,6 +71,9 @@ def check_info_json(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResu
     cfg = cfg or {}
     if snap.info is None:
         return _fail("info_json", "meta/info.json missing or not valid JSON")
+    features = snap.info.get("features", {})
+    if not isinstance(features, dict) or any(not isinstance(f, dict) for f in features.values()):
+        return _fail("info_json", "features must map names to feature objects")
     return _ok("info_json")
 
 
@@ -100,7 +103,12 @@ def check_fps(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
     if snap.info is None:
         return _skip("fps", "info.json unreadable")
     fps = snap.info.get("fps")
-    if not isinstance(fps, (int, float)) or fps <= 0:
+    if (
+        not isinstance(fps, (int, float))
+        or isinstance(fps, bool)
+        or not math.isfinite(fps)
+        or fps <= 0
+    ):
         return _fail("fps", f"fps must be a positive number, got {fps!r}")
     allowed = cfg.get("allowed")
     if allowed is not None and fps not in allowed:
@@ -116,6 +124,11 @@ def check_episodes_metadata(snap: DatasetSnapshot, cfg: dict | None = None) -> C
         return _fail("episodes_metadata", "meta/episodes.jsonl missing or not valid JSONL")
     if len(snap.episodes) == 0:
         return _fail("episodes_metadata", "episodes.jsonl is empty")
+    total = (snap.info or {}).get("total_episodes")
+    if total is not None and (type(total) is not int or total != len(snap.episodes)):
+        return _fail(
+            "episodes_metadata", f"declared total_episodes={total}, found {len(snap.episodes)}"
+        )
     return _ok("episodes_metadata", f"{len(snap.episodes)} episodes")
 
 
@@ -243,13 +256,21 @@ def check_task_indices(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckR
     bad = [
         ep.get("episode_index")
         for ep in snap.episodes
-        if (ti := ep.get("task_index")) is not None and ti >= total_tasks
+        if (ti := ep.get("task_index")) is not None
+        and (type(ti) is not int or not 0 <= ti < total_tasks)
     ]
+    for idx, df in snap.frames.items():
+        if "task_index" not in df:
+            continue
+        ids = df["task_index"].to_numpy()
+        if ids.dtype.kind not in "iu" or (ids < 0).any() or (ids >= total_tasks).any():
+            bad.append(idx)
     if bad:
+        invalid = _episode_ids(bad)
         return _fail(
             "task_indices",
-            f"{len(bad)} episode(s) reference task_index >= {total_tasks}",
-            bad=bad[:20],
+            f"{len(invalid)} episode(s) reference task_index outside [0, {total_tasks})",
+            bad=invalid[:20],
         )
     if isinstance(declared, int) and declared != total_tasks:
         return _fail(
@@ -314,11 +335,11 @@ def check_state_action_dims(snap: DatasetSnapshot, cfg: dict | None = None) -> C
             if col not in df.columns:
                 problems.append((idx, col, "column missing"))
                 continue
-            # dims from the first row only — converting the whole column
-            # here would cost a full np.stack for a number we can read off
-            # one element (col_array stays for the checks that need values)
-            val = df[col].iloc[0]
-            dim = len(val) if hasattr(val, "__len__") else 1
+            matrix = snap.col_array(idx, col)
+            if matrix is None:
+                problems.append((idx, col, "invalid or inconsistent numeric vectors"))
+                continue
+            dim = matrix.shape[1]
             if declared is not None and dim != declared:
                 problems.append((idx, col, f"dim {dim} != declared {declared}"))
     if problems:
@@ -422,7 +443,12 @@ def check_timestamps(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRes
     if snap.info is None or not snap.frames:
         return _skip("timestamps", "no readable frames or fps unknown")
     fps = snap.info.get("fps")
-    if not isinstance(fps, (int, float)) or fps <= 0:
+    if (
+        not isinstance(fps, (int, float))
+        or isinstance(fps, bool)
+        or not math.isfinite(fps)
+        or fps <= 0
+    ):
         return _skip("timestamps", "fps invalid, cannot check spacing")
     expected_dt = 1.0 / fps
     tolerance = cfg.get("spacing_tolerance", 0.1)
@@ -433,7 +459,11 @@ def check_timestamps(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRes
         if "timestamp" not in df.columns:
             problems.append((idx, "timestamp column missing"))
             continue
-        ts = np.asarray(df["timestamp"], dtype=float)
+        try:
+            ts = np.asarray(df["timestamp"], dtype=float)
+        except (ValueError, TypeError, OverflowError):
+            problems.append((idx, "non-numeric timestamp"))
+            continue
         if not np.isfinite(ts).all():
             problems.append((idx, "non-finite timestamps"))
             continue
@@ -468,8 +498,20 @@ def _declared_stats(snap: DatasetSnapshot) -> dict | None:
     if not path.is_file():
         return None
     try:
-        return json.loads(path.read_text())
-    except json.JSONDecodeError:
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict):
+            return None
+        for col in ("action", "observation.state"):
+            if col not in data:
+                continue
+            if not isinstance(data[col], dict):
+                return None
+            for field in ("mean", "std", "min", "max"):
+                values = np.asarray(data[col][field], dtype=float)
+                if values.ndim != 1 or not values.size or not np.isfinite(values).all():
+                    return None
+        return data
+    except (OSError, KeyError, ValueError, TypeError, OverflowError):
         return None
 
 
@@ -479,6 +521,11 @@ def check_stats_recompute(snap: DatasetSnapshot, cfg: dict | None = None) -> Che
         return _skip("stats_recompute", "no readable frames")
     declared = _declared_stats(snap)
     if declared is None:
+        if (snap.root / "meta" / "stats.json").is_file():
+            verdict = _warn if len(snap.frames) < len(snap.episodes or []) else _fail
+            return verdict(
+                "stats_recompute", "invalid or incomplete numeric stats in meta/stats.json"
+            )
         return _skip("stats_recompute", "meta/stats.json missing (informational)")
     mean_tol = cfg.get("mean_tolerance", 0.05)
     from tailor.stats import RunningStats
@@ -489,10 +536,16 @@ def check_stats_recompute(snap: DatasetSnapshot, cfg: dict | None = None) -> Che
         if not stats or col not in next(iter(snap.frames.values())).columns:
             continue
         running = RunningStats()
+        width = None
         for idx in snap.frames:
             arr = snap.col_array(idx, col)
             if arr is not None:
+                if width is not None and width != arr.shape[1]:
+                    return _fail("stats_recompute", f"{col}: inconsistent width at ep {idx}")
+                width = arr.shape[1]
                 running.update(arr)  # O(one episode) memory, never concatenates
+        if width is None:
+            return _fail("stats_recompute", f"{col}: no usable values")
         for stat_name, actual in (
             ("mean", running.mean),
             ("std", running.std),
@@ -500,6 +553,8 @@ def check_stats_recompute(snap: DatasetSnapshot, cfg: dict | None = None) -> Che
             ("max", running.max),
         ):
             decl = np.asarray(stats[stat_name], dtype=float)
+            if decl.shape != actual.shape:
+                return _fail("stats_recompute", f"{col}.{stat_name}: shape mismatch")
             scale = np.maximum(np.abs(decl), 1e-9)
             drift = float((np.abs(decl - actual) / scale).max())
             if drift > mean_tol:
@@ -544,7 +599,8 @@ def check_action_quality(snap: DatasetSnapshot, cfg: dict | None = None) -> Chec
     if "min" in action_stats and "max" in action_stats:
         lo = np.asarray(action_stats["min"], dtype=float)
         hi = np.asarray(action_stats["max"], dtype=float)
-        range_edges = (lo, hi, np.maximum(hi - lo, 1e-9))
+        if lo.shape == hi.shape:
+            range_edges = (lo, hi, np.maximum(hi - lo, 1e-9))
 
     frozen_eps: list[int] = []
     frozen_best: dict[int, int] = {}
@@ -555,7 +611,8 @@ def check_action_quality(snap: DatasetSnapshot, cfg: dict | None = None) -> Chec
         if actions is None or len(actions) < 2:
             continue
         # frozen: longest run of identical consecutive action vectors
-        same = (np.diff(actions, axis=0) == 0).all(axis=1)
+        deltas = np.abs(np.diff(actions, axis=0))
+        same = (deltas == 0).all(axis=1)
         longest = _longest_true_run(same)
         if longest >= frozen_frames:
             frozen_eps.append(idx)
@@ -566,7 +623,7 @@ def check_action_quality(snap: DatasetSnapshot, cfg: dict | None = None) -> Chec
         # range (stats.json) must stay under clip_run frames. In-sample
         # min/max would flag extreme frames by construction, so no declared
         # stats means this sub-check is skipped.
-        if range_edges is not None:
+        if range_edges is not None and range_edges[0].shape == actions.shape[1:]:
             lo, hi, span = range_edges
             at_edge = (actions <= lo + 0.01 * span) | (actions >= hi - 0.01 * span)
             for dim in range(at_edge.shape[1]):
@@ -574,7 +631,6 @@ def check_action_quality(snap: DatasetSnapshot, cfg: dict | None = None) -> Chec
                     clipped_eps.append(idx)
                     break
         # jumps: fraction of frame-to-frame deltas beyond k sigma
-        deltas = np.abs(np.diff(actions, axis=0))
         sigma = np.maximum(actions.std(axis=0), 1e-9)
         if (deltas > jump_sigma * sigma).any(axis=1).mean() > jump_ratio_max:
             jump_eps.append(idx)
@@ -604,7 +660,14 @@ def check_action_quality(snap: DatasetSnapshot, cfg: dict | None = None) -> Chec
 
 
 def _video_keys(info: dict) -> list[str]:
-    return [key for key, feat in info.get("features", {}).items() if feat.get("dtype") == "video"]
+    features = info.get("features")
+    if not isinstance(features, dict):
+        return []
+    return [
+        key
+        for key, feat in features.items()
+        if isinstance(feat, dict) and feat.get("dtype") == "video"
+    ]
 
 
 def _video_span(ep: dict, key: str) -> tuple[float, float] | None:
@@ -919,16 +982,15 @@ def check_video_streams(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
         # absorbs the usual off-by-a-couple, not systematic differences).
         # Container nb_frames metadata is trusted when present (MP4/H.264
         # carries it): reading the header beats demuxing every packet.
-        container = av.open(str(path))
-        stream = container.streams.video[0]
-        nb = int(getattr(stream, "frames", 0) or 0)
-        frames = nb if nb > 0 else sum(1 for p in container.demux(video=0) if p.dts is not None)
-        w, h = stream.codec_context.width, stream.codec_context.height
-        fps = _stream_fps(stream)
-        duration = _stream_duration_s(stream, container)
-        interlaced = _interlaced(stream)
-        rotation = _rotation_degrees(stream)
-        container.close()
+        with av.open(str(path)) as container:
+            stream = container.streams.video[0]
+            nb = int(getattr(stream, "frames", 0) or 0)
+            frames = nb if nb > 0 else sum(1 for p in container.demux(video=0) if p.dts is not None)
+            w, h = stream.codec_context.width, stream.codec_context.height
+            fps = _stream_fps(stream)
+            duration = _stream_duration_s(stream, container)
+            interlaced = _interlaced(stream)
+            rotation = _rotation_degrees(stream)
         return frames, w, h, fps, duration, interlaced, rotation
 
     # collect probe jobs first, run them in parallel (av releases the GIL),
@@ -1017,36 +1079,42 @@ def _decode_edge_frames(
 ) -> tuple[list[bool], list[bool]]:
     """Per-frame 'is black' flags for the first/last frames of one file.
 
-    Cheap content probe: only the head and tail are decoded (the classic
-    'camera never started' / 'recording cut off' failures live at the
-    edges), so cost is O(head+tail), not O(file).
+    Seeking can land a whole keyframe interval early. Decode through EOF
+    and keep a rolling tail so the last window actually ends on the last frame.
     """
+    from collections import deque
+    from itertools import islice
+
     import av
 
-    def _black_flags(container: "av.container.InputContainer", n: int) -> list[bool]:
-        flags: list[bool] = []
-        for frame in container.decode(container.streams.video[0]):
-            gray = frame.reformat(format="gray").to_ndarray()
-            dark = float((gray < BLACK_DARK_LEVEL).mean())
-            flags.append(dark >= BLACK_DARK_FRAC)
-            if len(flags) >= n:
-                break
-        return flags
+    def black(frame: "av.VideoFrame") -> bool:
+        gray = frame.reformat(format="gray").to_ndarray()
+        return bool(np.count_nonzero(gray < BLACK_DARK_LEVEL) >= BLACK_DARK_FRAC * gray.size)
 
     container = av.open(str(path))
     try:
-        head_flags = _black_flags(container, head)
-        tail_flags: list[bool] = []
         stream = container.streams.video[0]
+        frames = container.decode(stream)
+        head_flags = [black(frame) for frame in islice(frames, head)]
+        if not tail:
+            return head_flags, []
+        if len(head_flags) < head:
+            return head_flags, head_flags[-tail:]
         duration = _stream_duration_s(stream, container)
         fps = fps_hint or _stream_fps(stream) or 30.0
-        if duration and tail:
-            # seek into the file by container timestamp (µs), land before the
-            # target so the tail window is fully covered after keyframe realign
-            target = max(0.0, duration - (tail / fps) - 1.0)
+        target = duration - tail / fps if duration else 0
+        window = deque(head_flags, maxlen=tail)
+        if target > head / fps:
             container.seek(int(target * 1_000_000))
-            tail_flags = _black_flags(container, tail * 3)[-tail:]
-        return head_flags, tail_flags
+            frames = container.decode(stream)
+            # On small videos defer grayscale conversion until the final
+            # window is known. Bound retained pixel storage for HD cameras.
+            if 0 < stream.width * stream.height * tail * 4 <= 32 * 1024**2:
+                closing = deque(frames, maxlen=tail)
+                return head_flags, [black(frame) for frame in closing]
+            window.clear()
+        window.extend(black(frame) for frame in frames)
+        return head_flags, list(window)
     finally:
         container.close()
 
@@ -1085,8 +1153,14 @@ def check_video_black(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRe
     except OSError as exc:
         return _video_storage_failure("video_black", exc)
     problems: list[str] = []
-    for key, label, path, _expected, _episodes in jobs:
-        result = _safe_probe(lambda p: _decode_edge_frames(p, head, tail, None), path)
+    from concurrent.futures import ThreadPoolExecutor
+
+    def probe_edges(path: Path) -> tuple[list[bool], list[bool]] | Exception:
+        return _safe_probe(lambda p: _decode_edge_frames(p, head, tail, None), path)
+
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        results = pool.map(probe_edges, (job[2] for job in jobs))
+    for (key, label, *_), result in zip(jobs, results, strict=True):
         if isinstance(result, Exception):
             problems.append(f"{key}: {label} undecodable")
             continue
@@ -1487,6 +1561,9 @@ def check_frame_continuity(snap: DatasetSnapshot, cfg: dict | None = None) -> Ch
             continue
         if "frame_index" in df.columns:
             fi = np.asarray(df["frame_index"])
+            if fi.dtype.kind not in "iu":
+                by_class["holes"].append((idx, "frame_index must contain integers"))
+                continue
             if fi.size and (fi != np.arange(fi.size)).any():
                 if np.array_equal(np.sort(fi), np.arange(fi.size)):
                     # complete but reordered: FAIL, not WARN — official readers
@@ -1576,8 +1653,13 @@ def check_index_column(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckR
                 )
         df = snap.frames.get(idx)
         if has_cols and df is not None and len(df):
-            expected = offset + np.asarray(df["frame_index"])
+            indices = np.asarray(df["frame_index"])
             actual = np.asarray(df["index"])
+            if indices.dtype.kind not in "iu" or actual.dtype.kind not in "iu":
+                row_problems.append((idx, "index and frame_index must contain integers"))
+                offset += ln
+                continue
+            expected = offset + indices
             checked += len(df)
             bad = int((actual != expected).sum())
             if bad:
@@ -1639,6 +1721,8 @@ def check_training_readiness(snap: DatasetSnapshot, cfg: dict | None = None) -> 
 
 def check_portability(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
     cfg = cfg or {}
+    if snap.metadata_only:
+        return _skip("portability", "metadata-only run; dataset tree not scanned")
     if not snap.root.is_dir():
         return _skip("portability", "dataset root unreadable")
     problems = []
@@ -1706,18 +1790,20 @@ def check_splits(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
     cfg = cfg or {}
     if snap.info is None:
         return _skip("splits", "info.json unreadable")
-    splits = snap.info.get("splits") or {}
-    if len(splits) < 2:
-        return _ok("splits", "single split, no leakage possible")
+    splits = snap.info.get("splits", {})
+    if not isinstance(splits, dict):
+        return _fail("splits", "splits must map names to episode ranges")
     # lerobot declares splits as "start:end" episode ranges
     ranges = {}
     for name, spec in splits.items():
-        if isinstance(spec, str) and ":" in spec:
-            try:
-                a, b = spec.split(":", 1)
-                ranges[name] = (int(a), int(b))
-            except ValueError:
-                return _fail("splits", f"unparseable split spec {name}={spec!r}")
+        if not isinstance(spec, str) or not re.fullmatch(r"[0-9]+:[0-9]+", spec):
+            return _fail("splits", f"unparseable split spec {name}={spec!r}")
+        start, stop = map(int, spec.split(":"))
+        if start >= stop or (snap.episodes is not None and stop > len(snap.episodes)):
+            return _fail("splits", f"invalid episode range {name}={spec!r}")
+        ranges[name] = (start, stop)
+    if len(ranges) < 2:
+        return _ok("splits", "single split, no leakage possible")
     overlaps = []
     names = list(ranges)
     for i, n1 in enumerate(names):

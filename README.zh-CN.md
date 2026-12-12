@@ -31,8 +31,12 @@ pip install lerobot-tailor
 tailor check /path/to/lerobot/dataset
 tailor check dataset.zip                # zip 归档（自动剥掉包裹层目录）
 tailor check lerobot/unitreeh1_fold_clothes   # HF repo id：meta 预检，不下载全量
-tailor check lerobot/... --full               # 下载全部，跑满 25 条检查
+tailor check lerobot/... --full               # 下载全部数据，运行已启用的检查
 ```
+
+**在当前源码分支预检大目录**，运行 `uv run tailor check /path/to/dataset --metadata-only --json`。
+预检只看元数据。要检查帧和视频，去掉 `--metadata-only`。在慢速共享盘上可加
+`--io-timeout 120`，超时退出码为 124。JSON 的 `scope` 字段记录检查范围和加载的轨迹数。
 
 ```
 ┏━━━━━━━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━━━┓
@@ -184,7 +188,7 @@ tailor check /data/dataset --profile my_requirements.yaml
 · [每条检查的判定逻辑与坏数据复现](docs/checks.md)
 · [全部命令与参数](docs/cli.md)。
 
-## 25 条验收检查
+## 26 条验收检查
 
 | 检查项 | 抓什么问题 |
 | --- | --- |
@@ -208,6 +212,7 @@ tailor check /data/dataset --profile my_requirements.yaml
 | video_sync | 同一 episode 内多相机 from/to 时间戳漂移（v3.0 元数据级；无硬件同步的相机组） |
 | zero_variance | 永不变化的维度（std < eps）：归一化会除零 |
 | schema_consistency | 跨 episode 的列集/dtype 漂移 |
+| index_column | 核对全局帧编号及 v3 每条轨迹的起止行号 |
 | frame_continuity | 丢帧（行数 vs 声明长度、frame_index 有洞） |
 | training_readiness | episode 短于你的 policy chunk_size/horizon（配置后启用） |
 | portability | symlink（传输即断）、data/ 里的杂散文件、意外的顶层条目 |
@@ -227,15 +232,13 @@ bug——所有 v2.x 数据集的视频文件被误报缺失（合成 fixture �
 
 ## 性能
 
-每列数据只做一次 numpy 数组转换、全部检查共享（`DatasetSnapshot.col_array`）；
-视频探测走容器元数据（`nb_frames`）+ 线程池并行；连段扫描全部向量化。
-在 15 万帧合成数据集（300 episode × 500 帧）上：checks 阶段 0.79s → 0.22s，
-纯检查计算约 11 倍——端到端倍数更低，因为 PyAV 装载（约 0.16s，每进程一次）
-占了剩余时间的大头。复现：`python scripts/bench.py`。
+在仓库根目录运行 `uv run python scripts/bench.py --dataset /path/to/dataset --repeat 5`。
+脚本只读本地数据，预热一次后报告 5 次耗时的中位数。可分别看加载、验收、两者合计、
+同一目录自比较和血缘查询。计时不含 Python 启动。比较两个版本时，请核对加载的帧数和检查结果。
 
 ## 状态
 
-v0.10.0：25 条验收检查（含视频纵深）、`filter` / `clean` / 血缘台账、
+26 条验收检查（含视频纵深）、`filter` / `clean` / 血缘台账、
 `diff` 与 `datasheet`、`docs/` 下的完整参考文档。路线图按优先级排列：
 
 **验收纵深**——已完成到视频内容扫描（可选的全解码：冻结帧、镜头遮挡、模糊、中段黑屏）。

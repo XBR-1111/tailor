@@ -1,11 +1,23 @@
 """Core data structures shared by loader, expectations and report."""
 
+from __future__ import annotations
+
 import hashlib
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
+
+
+def numeric_matrix(series: Any) -> np.ndarray:
+    """Convert scalar or vector frame values in bulk, preserving the frame axis."""
+    import numpy as np
+
+    values = series.to_numpy()
+    array = np.asarray(values.tolist() if values.dtype.kind == "O" else values, dtype=float)
+    return array.reshape(len(array), -1) if array.ndim == 1 else array
 
 
 class Status(StrEnum):
@@ -52,6 +64,7 @@ class DatasetSnapshot:
         default_factory=dict, repr=False, compare=False
     )
     metadata_only: bool = False
+    metadata_error: str | None = None
     frame_errors: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -70,7 +83,13 @@ class DatasetSnapshot:
             if df is None or col not in df.columns or len(df) == 0:
                 self._col_cache[key] = None
             else:
-                self._col_cache[key] = np.stack([np.asarray(v, dtype=float) for v in df[col]])
+                try:
+                    matrix = numeric_matrix(df[col])
+                except (TypeError, ValueError, OverflowError):
+                    matrix = None
+                if matrix is not None and (matrix.ndim != 2 or not matrix.shape[1]):
+                    matrix = None
+                self._col_cache[key] = matrix
         return self._col_cache[key]
 
     def trajectory_digest(self, idx: int) -> str | None:
@@ -82,11 +101,14 @@ class DatasetSnapshot:
         hash equal, and NaN bytes hash equal to NaN bytes (which is the
         desired identity here).
         """
+        import numpy as np
+
         h = hashlib.sha256()
         parts = 0
         for col in ("observation.state", "action"):
             arr = self.col_array(idx, col)
             if arr is not None:
+                h.update(f"{col}:{arr.shape}:".encode())
                 h.update(np.ascontiguousarray(arr).tobytes())
                 parts += 1
         return h.hexdigest() if parts else None

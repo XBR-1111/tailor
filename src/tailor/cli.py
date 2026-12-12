@@ -9,7 +9,6 @@ import typer
 from rich.console import Console
 
 from tailor import __version__
-from tailor.expectations import run_all
 from tailor.ledger import dataset_fingerprint
 from tailor.loader import load_snapshot
 from tailor.model import CheckResult, Status
@@ -46,6 +45,11 @@ def check(
             " download the whole dataset, not just meta."
         ),
     ),
+    metadata_only: bool = typer.Option(
+        False,
+        "--metadata-only",
+        help="Preflight metadata without loading frame data or inspecting videos.",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
     markdown: Path | None = typer.Option(
         None,
@@ -66,6 +70,7 @@ def check(
     max_episodes: int | None = typer.Option(
         None,
         "--max-episodes",
+        min=1,
         help="Load frame data for N episodes. Dataset-wide metadata and video checks still run.",
     ),
     sample: str = typer.Option(
@@ -102,6 +107,7 @@ def check(
                 args.append(f"{flag}={value}")
         for flag, enabled in (
             ("--full", full),
+            ("--metadata-only", metadata_only),
             ("--json", json_output),
             ("--fail-on-warn", fail_on_warn),
             ("--fail-on-skip", fail_on_skip),
@@ -121,52 +127,89 @@ def check(
             exit_code = 124
         raise typer.Exit(code=exit_code)
 
+    from tailor.expectations import run_all
     from tailor.profile import ProfileError, load_profile
     from tailor.source import resolve_input
 
-    typer.echo("Resolving dataset input", err=True)
-    # A successful input resolution without a local path is a Hub snapshot.
-    try:
-        metadata_only = not full and not path.exists()
-        root = resolve_input(str(path), full=full)
-    except (FileNotFoundError, NotADirectoryError) as e:
-        console.print(f"[red]{e}[/red]")
-        raise typer.Exit(code=2) from e
-    except Exception as e:  # HF/network errors are many and varied; keep the
-        # exit-code contract (2 = unreadable input) instead of a raw traceback
-        console.print(f"[red]input failed:[/red] {e}")
-        raise typer.Exit(code=2) from e
+    def input_error(message: str) -> None:
+        typer.echo(message, err=True)
+        if json_output:
+            typer.echo(render_json([CheckResult("input_error", Status.FAIL, message)], str(path)))
 
     prof = None
     if profile is not None:
         try:
             prof = load_profile(profile)
         except ProfileError as e:
-            console.print(f"[red]invalid profile:[/red] {e}")
+            input_error(f"invalid profile: {e}")
             raise typer.Exit(code=2) from e
-    if sample not in ("first", "last"):
-        console.print(f"[red]--sample must be 'first' or 'last', got {sample!r}[/red]")
+    if metadata_only and (full or max_episodes is not None):
+        input_error("--metadata-only cannot be combined with --full or --max-episodes")
         raise typer.Exit(code=2)
-    typer.echo("Loading dataset metadata and frames", err=True)
+    if sample not in ("first", "last"):
+        input_error(f"--sample must be 'first' or 'last', got {sample!r}")
+        raise typer.Exit(code=2)
+    typer.echo("Resolving dataset input", err=True)
+    # A successful input resolution without a local path is a Hub snapshot.
+    try:
+        metadata_only = metadata_only or (not full and not path.exists())
+        root = resolve_input(str(path), full=full)
+    except (FileNotFoundError, NotADirectoryError) as e:
+        input_error(str(e))
+        raise typer.Exit(code=2) from e
+    except Exception as e:  # HF/network errors are many and varied; keep the
+        # exit-code contract (2 = unreadable input) instead of a raw traceback
+        input_error(f"input failed: {e}")
+        raise typer.Exit(code=2) from e
+
+    if metadata_only and max_episodes is not None:
+        input_error("remote frame sampling requires --full")
+        raise typer.Exit(code=2)
+    typer.echo(
+        "Metadata only: frames and videos excluded"
+        if metadata_only
+        else "Loading dataset metadata and frames",
+        err=True,
+    )
     snap = load_snapshot(
         root, max_episodes=max_episodes, sample=sample, metadata_only=metadata_only
     )
     if not snap.readable:
-        console.print(
-            "[red]dataset unreadable:[/red] missing meta/info.json or meta/episodes.jsonl"
-        )
+        reason = snap.metadata_error
+        if not snap.info:
+            reason = "missing or invalid meta/info.json"
+        elif not reason:
+            location = (
+                "meta/episodes/chunk-*/file-*.parquet"
+                if snap.info.get("codebase_version") == "v3.0"
+                else "meta/episodes.jsonl"
+            )
+            reason = f"missing or invalid {location}"
+        input_error(f"dataset unreadable: {reason}")
         raise typer.Exit(code=2)
     results = run_all(snap, profile=prof, on_progress=lambda message: typer.echo(message, err=True))
+    scope = {
+        "metadata_only": metadata_only,
+        "episodes_total": len(snap.episodes or []),
+        "episodes_loaded": len(snap.frames),
+        "sample": sample if max_episodes is not None else None,
+    }
+    label = str(path)
+    if metadata_only:
+        label += " (metadata only)"
+    elif max_episodes is not None:
+        count = f"{len(snap.frames)}/{len(snap.episodes or [])}"
+        label += f" ({sample} sample, frames loaded for {count} episodes)"
     if json_output:
-        typer.echo(render_json(results, str(path)))
+        typer.echo(render_json(results, str(path), scope=scope))
     else:
-        render_terminal(results, str(path))
+        render_terminal(results, label)
         if profile is not None:
             console.print(f"[dim]profile: {profile}[/dim]")
     if markdown is not None:
         from tailor.report import render_markdown
 
-        markdown.write_text(render_markdown(results, str(path)))
+        markdown.write_text(render_markdown(results, label))
         err_console.print(f"[dim]markdown report: {markdown}[/dim]")
     fails = sum(r.status == Status.FAIL for r in results)
     warns = sum(r.status == Status.WARN for r in results)
@@ -221,6 +264,7 @@ def filter_(
             "(see --drop-episodes / --min-length / --dedupe / --from-check)"
         )
         raise typer.Exit(code=2)
+    from tailor.expectations import run_all
     from tailor.filtering import (
         FilterPlan,
         collect_drops,
@@ -229,7 +273,7 @@ def filter_(
         rewrite_filtered_dataset,
     )
 
-    snap = load_snapshot(path)
+    snap = load_snapshot(path, metadata_only=dry_run and not (dedupe or from_check))
     if not snap.readable:
         err_console.print("[red]dataset unreadable[/red]")
         raise typer.Exit(code=2)
@@ -363,7 +407,7 @@ def clean(
         console.print("[red]dataset unreadable[/red]")
         raise typer.Exit(code=2)
     from tailor.cleaning import _QUANTILE_KEY, apply_clean, recompute_stats
-    from tailor.expectations import check_episode_files
+    from tailor.expectations import check_episode_files, run_all
 
     do_stats, do_ts = not no_stats, not no_timestamps
     if not (do_stats or do_ts):
@@ -473,7 +517,7 @@ def provenance(path: Path = typer.Argument(..., help="Path to a dataset.")) -> N
     """Show the tailor ledger: every filter/clean this dataset's lineage records."""
     from tailor.ledger import read_ledger, render_ledger
 
-    snap = load_snapshot(path)
+    snap = load_snapshot(path, metadata_only=True)
     if not snap.readable:
         console.print("[red]dataset unreadable[/red]")
         raise typer.Exit(code=2)
@@ -491,12 +535,11 @@ def diff(
 
     from tailor.diff import diff_datasets, render_diff
 
-    for p in (old, new):
-        snap = load_snapshot(p)
-        if not snap.readable:
-            console.print(f"[red]dataset unreadable: {p}[/red]")
-            raise typer.Exit(code=2)
-    report = diff_datasets(old, new)
+    try:
+        report = diff_datasets(old, new)
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
     if json_out:
         typer.echo(json.dumps(dataclasses.asdict(report), indent=2, ensure_ascii=False))
     else:
@@ -518,13 +561,18 @@ def datasheet(
 ) -> None:
     """Generate a delivery datasheet: overview, features, acceptance, lineage."""
     from tailor.datasheet import build_datasheet
-    from tailor.profile import load_profile
+    from tailor.expectations import run_all
+    from tailor.profile import ProfileError, load_profile
 
+    try:
+        prof = load_profile(profile) if profile else None
+    except ProfileError as exc:
+        typer.echo(f"invalid profile: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
     snap = load_snapshot(path)
     if not snap.readable:
         console.print("[red]dataset unreadable[/red]")
         raise typer.Exit(code=2)
-    prof = load_profile(profile) if profile else None
     text = build_datasheet(path, run_all(snap, prof))
     if output is None:
         console.print(text)

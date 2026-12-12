@@ -30,7 +30,7 @@ pyarrow/pandas/PyAV alone. Only `tailor filter` needs it:
 uv run ruff check .          # lint
 uv run ruff format .         # format
 uv run mypy src              # types
-uv run pytest --cov=tailor   # tests + coverage floor (75%)
+uv run pytest --cov=tailor   # tests + coverage floor (81%)
 ```
 
 4. Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:` …).
@@ -79,3 +79,5 @@ Release checklist (in order, before tagging):
    If they do, split the tag or defer the MINOR items to Unreleased.
 2. Confirm the section heading version matches `pyproject.toml`.
 3. Confirm tests/lint/mypy are green on the commit being tagged.
+
+See [local performance measurements](docs/performance.md) for the measurement conditions and results.

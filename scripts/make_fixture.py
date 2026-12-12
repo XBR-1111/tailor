@@ -462,6 +462,13 @@ def _write_info(meta: Path, fmt: str, corrupt: str | None, total_frames: int) ->
     )
 
 
+def generate(out: Path, fmt: str, corrupt: str | None) -> None:
+    maker = make_v2 if fmt == "v2.1" else make_v3
+    maker(out, corrupt)
+    if corrupt == "unreadable-parquet":
+        sorted((out / "data").rglob("*.parquet"))[0].write_bytes(b"incomplete Parquet")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path, help="output dataset directory")
@@ -473,10 +480,7 @@ def main() -> None:
     set_scale(args.episodes, args.frames)
     if args.out.exists():
         shutil.rmtree(args.out)
-    maker = make_v2 if args.format == "v2.1" else make_v3
-    maker(args.out, args.corrupt)
-    if args.corrupt == "unreadable-parquet":
-        sorted((args.out / "data").rglob("*.parquet"))[0].write_bytes(b"incomplete Parquet")
+    generate(args.out, args.format, args.corrupt)
     tag = f" (format={args.format}" + (f", corrupt={args.corrupt})" if args.corrupt else ")")
     print(f"fixture written: {args.out}{tag}")
 

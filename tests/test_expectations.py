@@ -1,7 +1,6 @@
 """Acceptance-suite tests: a clean synthetic fixture passes, each corruption is caught."""
 
-import subprocess
-import sys
+import runpy
 from pathlib import Path
 
 import pandas as pd
@@ -20,13 +19,11 @@ def make_fixture(
     tmp_path: Path, corrupt: str | None = None, fmt: str = "v2.1", frames: int | None = None
 ) -> Path:
     out = tmp_path / f"ds_{fmt}_{corrupt or 'clean'}_f{frames or 20}"
-    subprocess.run(
-        [sys.executable, str(MAKE_FIXTURE), str(out), "--format", fmt]
-        + (["--corrupt", corrupt] if corrupt else [])
-        + (["--frames", str(frames)] if frames else []),
-        check=True,
-        capture_output=True,
-    )
+    # Isolate the generator's scale globals without starting Python and importing
+    # pandas, Arrow and PyAV in a new interpreter for every test.
+    fixture = runpy.run_path(str(MAKE_FIXTURE))
+    fixture["set_scale"](3, frames or 20)
+    fixture["generate"](out, fmt, corrupt)
     return out
 
 

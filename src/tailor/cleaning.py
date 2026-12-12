@@ -22,7 +22,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from tailor.model import DatasetSnapshot
+from tailor.model import DatasetSnapshot, numeric_matrix
 from tailor.stats import RunningStats
 
 _NUMERIC_COLS = (
@@ -81,7 +81,7 @@ def recompute_stats(
                 if col == "timestamp" and path in to_repair:
                     arr, _ = _timestamp_values(df, fps)
                 else:
-                    arr = np.stack([np.asarray(v, dtype=float) for v in df[col]])
+                    arr = numeric_matrix(df[col])
                 if not np.isfinite(arr).all():
                     raise ValueError(f"cannot recompute {col!r}: non-finite values in {path}")
                 yield col, arr.reshape(len(arr), -1)
@@ -156,9 +156,10 @@ def detect_timestamp_changes(snap: DatasetSnapshot, fps: float) -> tuple[list[Pa
     changed_files: list[Path] = []
     changed_rows = 0
     for f in _data_files(snap):
-        df = pd.read_parquet(f)
-        if "frame_index" not in df.columns or "timestamp" not in df.columns:
-            continue
+        with pq.ParquetFile(f) as parquet:
+            if not {"frame_index", "timestamp"}.issubset(parquet.schema_arrow.names):
+                continue
+            df = parquet.read(columns=["frame_index", "timestamp"]).to_pandas()
         _, diff = _timestamp_values(df, fps)
         if not diff.any():
             continue

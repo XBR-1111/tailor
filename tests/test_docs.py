@@ -85,3 +85,10 @@ def test_cli_doc_flags_match_cli_source() -> None:
     doc_flags = set(re.findall(r"--[A-Za-z][\w-]*", md))
     assert code_flags <= doc_flags, f"undocumented: {code_flags - doc_flags}"
     assert doc_flags <= code_flags, f"invented: {doc_flags - code_flags}"
+
+
+@pytest.mark.parametrize("doc", ["README.md", "README.zh-CN.md"])
+def test_readme_includes_all_checks(doc: str) -> None:
+    md = (ROOT / doc).read_text()
+    missing = [name for name in EXPECTATIONS if f"| {name} |" not in md]
+    assert not missing

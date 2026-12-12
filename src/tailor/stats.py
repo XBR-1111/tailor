@@ -9,7 +9,7 @@ concatenate in memory (the reason this module exists) reduce exactly.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -19,7 +19,7 @@ class RunningStats:
     """Stream min/max/mean/std over (n_frames, dims) chunks.
 
     update() with each chunk; read .min/.max/.mean/.std/.count at the end.
-    Untouched (no update called) reads are all zeros with count 0.
+    Before the first sample, count is empty and other properties raise ValueError.
     """
 
     _count: int = 0
@@ -27,9 +27,6 @@ class RunningStats:
     _max: np.ndarray | None = None
     _mean: np.ndarray | None = None
     _m2: np.ndarray | None = None
-    _chunks: list = field(default_factory=list, repr=False)
-    _cache: tuple | None = None
-    _dims: int = 0
 
     def update(self, arr: np.ndarray) -> None:
         """Fold one (n, dims) float array into the running state."""
@@ -41,60 +38,50 @@ class RunningStats:
         n, dims = arr.shape
         chunk_mean = arr.mean(axis=0)
         chunk_m2 = ((arr - chunk_mean) ** 2).sum(axis=0)
-        self._chunks.append((n, chunk_mean, chunk_m2, arr.min(axis=0), arr.max(axis=0)))
-        self._count += n
-        self._dims = dims
-        self._cache = None  # invalidate merged view
-
-    def _merged(self) -> tuple:
-        if self._cache is not None:
-            return self._cache
-        # Chan et al. merge; O(chunks), numerically stable
-        it = iter(self._chunks)
-        n, mu, m2, lo, hi = next(it)
-        for n_b, mu_b, m2_b, lo_b, hi_b in it:
-            n_a = n
-            delta = mu_b - mu
-            n = n_a + n_b
-            mu = mu + delta * n_b / n
-            m2 = m2 + m2_b + delta * delta * n_a * n_b / n
-            lo = np.minimum(lo, lo_b)
-            hi = np.maximum(hi, hi_b)
-        result = (n, mu, m2, lo, hi)
-        self._cache = result
-        return result
+        lo = arr.min(axis=0)
+        hi = arr.max(axis=0)
+        if self._mean is None:
+            self._min, self._max = lo, hi
+            self._mean, self._m2 = chunk_mean, chunk_m2
+            self._count = n
+            return
+        if dims != self._mean.size:
+            raise ValueError("inconsistent feature width")
+        # Merge immediately. Only four vectors survive between updates.
+        assert self._m2 is not None and self._min is not None and self._max is not None
+        delta = chunk_mean - self._mean
+        total = self._count + n
+        self._mean = self._mean + delta * n / total
+        self._m2 = self._m2 + chunk_m2 + delta * delta * self._count * n / total
+        self._min = np.minimum(self._min, lo)
+        self._max = np.maximum(self._max, hi)
+        self._count = total
 
     @property
     def count(self) -> np.ndarray:
-        if not self._chunks:
-            return np.zeros(getattr(self, "_dims", 0), dtype=np.int64)
-        n, _, _, _, _ = self._merged()
-        return np.full(self._dims, n, dtype=np.int64)
+        dims = 0 if self._mean is None else self._mean.size
+        return np.full(dims, self._count, dtype=np.int64)
 
     @property
     def min(self) -> np.ndarray:
-        if not self._chunks:
+        if self._min is None:
             raise ValueError("no data")
-        _, _, _, lo, _ = self._merged()
-        return lo
+        return self._min
 
     @property
     def max(self) -> np.ndarray:
-        if not self._chunks:
+        if self._max is None:
             raise ValueError("no data")
-        _, _, _, _, hi = self._merged()
-        return hi
+        return self._max
 
     @property
     def mean(self) -> np.ndarray:
-        if not self._chunks:
+        if self._mean is None:
             raise ValueError("no data")
-        _, mu, _, _, _ = self._merged()
-        return mu
+        return self._mean
 
     @property
     def std(self) -> np.ndarray:
-        if not self._chunks:
+        if self._m2 is None:
             raise ValueError("no data")
-        n, _, m2, _, _ = self._merged()
-        return np.sqrt(m2 / n)
+        return np.sqrt(self._m2 / self._count)

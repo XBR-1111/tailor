@@ -17,6 +17,7 @@ Unknown check names or keys are rejected loudly — a typo in a requirements
 file must fail fast, not silently keep a default that was meant to change.
 """
 
+import math
 from pathlib import Path
 
 import yaml
@@ -67,9 +68,56 @@ def load_profile(path: Path) -> dict:
     """Parse and validate a profile file into a per-check config dict."""
     try:
         raw = yaml.safe_load(path.read_text()) or {}
+    except (OSError, UnicodeError) as e:
+        raise ProfileError(f"cannot read {path}: {e}") from e
     except yaml.YAMLError as e:
         raise ProfileError(f"invalid YAML: {e}") from e
     return parse_profile(raw)
+
+
+def _validate_value(name: str, key: str, value: object) -> None:
+    def number(x: object) -> bool:
+        return (
+            isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x >= 0
+        )
+
+    if key == "allowed":
+        if name == "fps" and value is None:
+            return
+        if isinstance(value, list) and value:
+            if name == "fps" and all(number(v) and v > 0 for v in value):
+                return
+            if name == "codebase_version" and all(isinstance(v, str) and v for v in value):
+                return
+        expected = "a nonempty list of positive rates" if name == "fps" else "a list of versions"
+    elif key == "frozen_ignore":
+        if isinstance(value, list) and all(v in ("prefix", "mid", "suffix") for v in value):
+            return
+        expected = "a list of prefix, mid or suffix"
+    elif key in (
+        "min",
+        "chunk_size",
+        "frozen_frames",
+        "clip_run",
+        "head_frames",
+        "tail_frames",
+        "frame_tolerance",
+    ):
+        if key == "chunk_size" and value is None:
+            return
+        lower = 0 if key in ("frame_tolerance", "min") else 1
+        if type(value) is int and value >= lower:
+            return
+        expected = f"an integer >= {lower}"
+    elif key in ("dark_share", "blur_cover", "jump_ratio"):
+        if number(value) and isinstance(value, (int, float)) and value <= 1:
+            return
+        expected = "a fraction between 0 and 1"
+    else:
+        if number(value):
+            return
+        expected = "a finite nonnegative number"
+    raise ProfileError(f"checks.{name}.{key} must be {expected}, got {value!r}")
 
 
 def parse_profile(raw: object) -> dict:
@@ -110,6 +158,7 @@ def parse_profile(raw: object) -> dict:
             elif key not in defaults:
                 raise ProfileError(f"checks.{name} has no configurable key '{key}'")
             else:
+                _validate_value(name, key, value)
                 merged[key] = value
         profile[name] = merged
     return profile

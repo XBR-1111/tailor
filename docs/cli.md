@@ -24,7 +24,7 @@ Every command exits **0** on success, **2** when the input is unreadable.
 ```bash
 tailor check PATH [--profile FILE] [--json] [--markdown FILE]
                   [--fail-on-warn] [--fail-on-skip] [--max-episodes N [--sample first|last]]
-                  [--full] [--io-timeout SECONDS]
+                  [--full | --metadata-only] [--io-timeout SECONDS]
 ```
 
 | flag | effect |
@@ -34,9 +34,10 @@ tailor check PATH [--profile FILE] [--json] [--markdown FILE]
 | `--markdown FILE` | write a PR/dataset-card friendly report |
 | `--fail-on-warn` | treat WARN as failure for the exit code (strict CI gate) |
 | `--fail-on-skip` | exit **3** when any check was SKIPped — a remote meta-only run leaves file-dependent checks unjudged, and a green exit there is not a full pass |
-| `--max-episodes N` | load frame data for N episodes. Dataset-wide checks such as `video_files`, `video_streams` and `video_black` still run |
+| `--max-episodes N` | load frame data for up to N episodes (N ≥ 1). Dataset-wide checks such as `video_files`, `video_streams` and `video_black` still run |
 | `--sample first\|last` | choose which N episodes supply frames. The default `last` covers the tail, where corruption can occur |
-| `--full` | remote only: download everything, run all checks |
+| `--metadata-only` | check metadata without inspecting frame files or videos. ZIP inputs are still extracted. Incompatible with `--full` and `--max-episodes` |
+| `--full` | download all remote files. Required for remote frame sampling |
 | `--io-timeout SECONDS` | set a total deadline for the check, including input loading |
 
 The exit codes are **0** for accepted, **1** for rejected (including WARN with
@@ -52,6 +53,7 @@ a worker that the operating system still has blocked on storage.
 {
   "dataset": "/data/ds",
   "verdict": "accepted",          // or "rejected"
+  "scope": {"metadata_only": false, "episodes_loaded": 38, "episodes_total": 38, "sample": null},
   "summary": {"passed": 22, "warn": 1, "failed": 0, "skipped": 2},
   "checks": [
     {"name": "fps", "status": "PASS", "message": "30", "details": {...}}
@@ -65,7 +67,12 @@ it never counts against the verdict. Note that `verdict` follows FAILs only;
 `--json` does not change that, and `--fail-on-warn` affects the exit code,
 not the payload.
 
-Remote metadata-only runs skip file checks. Local inputs and remote runs with
+The scope counts episodes with loaded frame tables. A sampled or metadata-only
+verdict applies only to the work shown. A preflight skips file and portability checks.
+With `--json`, input resolution, metadata and profile errors produce an
+`input_error` check and exit 2. Argument parsing errors use CLI diagnostics on stderr.
+
+Metadata-only runs skip file checks. Local inputs and remote runs with
 `--full` fail when required data or video files are missing.
 
 Input loading and check progress go to stderr as each stage starts. With
@@ -166,8 +173,8 @@ Prints every event in `meta/tailor_ledger.jsonl` — the ledger `filter` and
 tailor diff OLD NEW [--json]
 ```
 
-Meta-level comparison of two dataset versions, without decoding or parsing
-parquet: structure (version, fps, counts, splits), feature-schema drift,
+Meta-level comparison of two dataset versions, without decoding video or reading
+frame Parquet files (v3 metadata still uses Parquet). This covers structure (version, fps, counts, splits), feature-schema drift,
 episode set and length changes, video pointer and file-size changes (a
 re-encode signal), stats.json drift. Exit **0** when identical, **1** when
 versions differ, **2** when either side is unreadable. `--json` emits the full

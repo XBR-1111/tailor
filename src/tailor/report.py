@@ -41,11 +41,12 @@ def render_terminal(results: list[CheckResult], dataset: str) -> None:
     console.print(footer)
 
 
-def render_json(results: list[CheckResult], dataset: str) -> str:
+def render_json(results: list[CheckResult], dataset: str, *, scope: dict | None = None) -> str:
     fails, warns, passes, skips = _counts(results)
     return json.dumps(
         {
             "dataset": dataset,
+            **({"scope": scope} if scope is not None else {}),
             "verdict": "rejected" if fails else "accepted",
             "summary": {
                 "passed": passes,

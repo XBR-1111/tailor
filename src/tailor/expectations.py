@@ -12,8 +12,10 @@ import json
 import math
 import os
 import re
+from bisect import bisect_left
 from collections.abc import Callable, Iterable
 from errno import ELOOP, ENOENT, ENOTDIR
+from functools import partial
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -21,6 +23,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 import numpy as np
 import pandas as pd
 
+from tailor.flicker import detect_flicker, quadrant_means
 from tailor.loader import SUPPORTED_VERSIONS, _episode_parquet_path, _v3_episode_shard
 from tailor.model import CheckResult, DatasetSnapshot, Status
 
@@ -1180,7 +1183,9 @@ def check_video_black(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRe
     return _ok("video_black", f"{len(keys)} stream(s), edges not black")
 
 
-def _decode_content_measures(path: Path, gray_width: int = 64) -> dict | None:
+def _decode_content_measures(
+    path: Path, gray_width: int = 64, *, flicker: bool = False
+) -> dict | None:
     """One full decode: per-frame brightness/dark share/MAD/repeat flags,
     Laplacian variance every BLUR_EVERY frames, timestamps.
 
@@ -1205,53 +1210,60 @@ def _decode_content_measures(path: Path, gray_width: int = 64) -> dict | None:
         container = av.open(str(path))
     except Exception:
         return None
-    stream = container.streams.video[0]
-    tb = float(stream.time_base) if stream.time_base else None
-    prev16: np.ndarray | None = None
-    prev_id: np.ndarray | None = None
-    t0 = None
-    for i, fr in enumerate(container.decode(stream)):
-        t = (
-            fr.pts * tb
-            if (fr.pts is not None and tb)
-            else (out["t"][-1] + 1 / 30 if out["t"] else 0.0)
-        )
-        t0 = t if t0 is None else t0
-        t -= t0
-        aw = max(16, min(gray_width, fr.width - fr.width % 2))
-        h2 = max(2, int(round(fr.height * aw / fr.width / 2) * 2))
-        g = fr.reformat(width=aw, height=h2, format="gray").to_ndarray()
-        g16 = g.astype(np.int16)
-        out["t"].append(t)
-        out["mean"].append(float(g.mean()))
-        out["std"].append(float(g.std()))
-        out["dark"].append(float((g < BLACK_DARK_LEVEL).mean()))
-        if prev16 is not None:
-            out["mad"].append(float(np.abs(g16 - prev16).mean() / 255))
-        else:
-            out["mad"].append(float("nan"))
-        if prev_id is not None and prev_id.shape == g.shape:
-            dif = np.abs(g16 - prev_id)
-            out["ident"].append(bool(np.count_nonzero(dif > 2) <= 0.0005 * g.size))
-            out["exact"].append(bool(not dif.any()))
-        else:
-            out["ident"].append(False)
-            out["exact"].append(False)
-        if i % BLUR_EVERY == 0:
-            f = g.astype(np.float32)
-            lap = (
-                np.roll(f, 1, 0) + np.roll(f, -1, 0) + np.roll(f, 1, 1) + np.roll(f, -1, 1) - 4 * f
-            )
-            core = lap[1:-1, 1:-1]
-            out["lap_t"].append(t)
-            out["lap"].append(float(core.var()))
-            # p99 of |Laplacian|: an in-focus frame keeps sharp edges even when
-            # the scene is mostly flat (close-up against a plain surface), so
-            # p99 stays ≥~75; a defocused lens has NO edge anywhere and p99
-            # collapses to the sensor-noise floor (~10 on our 64-px grayscale)
-            out["lap99"].append(float(np.percentile(np.abs(core), 99)))
-        prev16, prev_id = g16, g
-    container.close()
+    if flicker:
+        out.update(flicker_t=[], flicker_luma=[])
+    with container:
+        stream = container.streams.video[0]
+        prev16: np.ndarray | None = None
+        prev_id: np.ndarray | None = None
+        t0 = None
+        for i, fr in enumerate(container.decode(stream)):
+            pts = fr.time
+            if pts is None:
+                t = out["t"][-1] + 1 / 30 if out["t"] else 0.0
+            else:
+                t0 = pts if t0 is None else t0
+                t = pts - t0
+            aw = max(16, min(gray_width, fr.width - fr.width % 2))
+            h2 = max(2, int(round(fr.height * aw / fr.width / 2) * 2))
+            g = fr.reformat(width=aw, height=h2, format="gray").to_ndarray()
+            g16 = g.astype(np.int16)
+            if flicker:
+                out["flicker_t"].append(t if pts is not None else float("nan"))
+                out["flicker_luma"].append(quadrant_means(g))
+            out["t"].append(t)
+            out["mean"].append(float(g.mean()))
+            out["std"].append(float(g.std()))
+            out["dark"].append(float((g < BLACK_DARK_LEVEL).mean()))
+            if prev16 is not None:
+                out["mad"].append(float(np.abs(g16 - prev16).mean() / 255))
+            else:
+                out["mad"].append(float("nan"))
+            if prev_id is not None and prev_id.shape == g.shape:
+                dif = np.abs(g16 - prev_id)
+                out["ident"].append(bool(np.count_nonzero(dif > 2) <= 0.0005 * g.size))
+                out["exact"].append(bool(not dif.any()))
+            else:
+                out["ident"].append(False)
+                out["exact"].append(False)
+            if i % BLUR_EVERY == 0:
+                f = g.astype(np.float32)
+                lap = (
+                    np.roll(f, 1, 0)
+                    + np.roll(f, -1, 0)
+                    + np.roll(f, 1, 1)
+                    + np.roll(f, -1, 1)
+                    - 4 * f
+                )
+                core = lap[1:-1, 1:-1]
+                out["lap_t"].append(t)
+                out["lap"].append(float(core.var()))
+                # p99 of |Laplacian|: an in-focus frame keeps sharp edges even when
+                # the scene is mostly flat (close-up against a plain surface), so
+                # p99 stays ≥~75; a defocused lens has NO edge anywhere and p99
+                # collapses to the sensor-noise floor (~10 on our 64-px grayscale)
+                out["lap99"].append(float(np.percentile(np.abs(core), 99)))
+            prev16, prev_id = g16, g
     return out
 
 
@@ -1271,7 +1283,7 @@ def _true_runs(t: "np.ndarray", flags: "np.ndarray", min_len: float) -> list[tup
     return spans
 
 
-def _content_problems(measures: dict, cfg: dict) -> list[str]:
+def _content_problems(measures: dict, cfg: dict, *, spans: list[dict] | None = None) -> list[str]:
     """Content-level problems in one decoded segment (seconds + reason)."""
     t = np.asarray(measures["t"], dtype=float)
     if len(t) < 2:
@@ -1279,6 +1291,12 @@ def _content_problems(measures: dict, cfg: dict) -> list[str]:
     problems: list[str] = []
     dt = float(np.median(np.diff(t)))
     dur = float(t[-1]) + dt
+
+    def record(kind: str, start: float, end: float, message: str) -> None:
+        problems.append(message)
+        if spans is not None:
+            spans.append({"kind": kind, "start_s": start, "end_s": end, "message": message})
+
     dark = np.asarray(measures["dark"], dtype=float) >= 0.98
     std = np.asarray(measures["std"], dtype=float)
     mean = np.asarray(measures["mean"], dtype=float)
@@ -1300,7 +1318,12 @@ def _content_problems(measures: dict, cfg: dict) -> list[str]:
                 if d_start <= edge and d_start <= d_end
                 else ("suffix" if d_end <= edge else "mid")
             )
-            problems.append(f"frozen[{pos}] {b - a:.1f}s from {a:.1f}s (repeated frames)")
+            record(
+                f"frozen[{pos}]",
+                a,
+                b,
+                f"frozen[{pos}] {b - a:.1f}s from {a:.1f}s (repeated frames)",
+            )
     # black spans away from the file edges (edges are video_black's job).
     # A real recorder failure cuts from a normally lit scene to black; a wrist
     # camera dimming into black has already gone dark for a second before
@@ -1314,16 +1337,16 @@ def _content_problems(measures: dict, cfg: dict) -> list[str]:
         pre = mean[(t >= a - 0.5) & (t < a)]
         if len(pre) and float(np.median(pre)) < onset:
             continue
-        problems.append(f"black {b - a:.1f}s from {a:.1f}s (mid-file)")
+        record("black", a, b, f"black {b - a:.1f}s from {a:.1f}s (mid-file)")
     # flat frame while lit: lens covered / featureless scene
     lit = mean[~dark]
     norm = float(np.median(lit)) if len(lit) else 0.0
     cover = (std < 8.0) & (mean < 0.7 * norm) & ~dark if norm else np.zeros(len(t), bool)
     for a, b in _true_runs(t, cover, float(cfg.get("flat_min_s", 1.0))):
-        problems.append(f"covered {b - a:.1f}s from {a:.1f}s (flat and dark: lens blocked)")
+        record("covered", a, b, f"covered {b - a:.1f}s from {a:.1f}s (flat and dark: lens blocked)")
     over = (mean > 245.0) & (std < 10.0)
     for a, b in _true_runs(t, over, 1.0):
-        problems.append(f"overexposed {b - a:.1f}s from {a:.1f}s (washed out)")
+        record("overexposed", a, b, f"overexposed {b - a:.1f}s from {a:.1f}s (washed out)")
     # blur: p99 of |Laplacian| collapses only when no edge is sharp anywhere.
     # Variance cannot separate defocus from a legitimately flat close-up (a
     # wrist camera against a plain surface sits at 5-15, the same range as
@@ -1340,14 +1363,19 @@ def _content_problems(measures: dict, cfg: dict) -> list[str]:
     if len(lap99):
         soft_frac = float((lap99 < floor).mean())
         if soft_frac >= cover_frac:
-            problems.append(f"no sharp edges in {soft_frac:.0%} of frames (defocus / dirty lens)")
+            record(
+                "blur",
+                0.0,
+                dur,
+                f"no sharp edges in {soft_frac:.0%} of frames (defocus / dirty lens)",
+            )
     return problems
 
 
 def _video_segments(
     snap: DatasetSnapshot, keys: list[str], ep_indices: set[int] | None = None
-) -> list[tuple[str, str, Path, float | None, float | None]]:
-    """(key, label, path, start_s, end_s) — v2 one file per episode, v3
+) -> list[tuple[str, str, int, Path, float | None, float | None]]:
+    """(key, label, episode, path, start_s, end_s) — v2 one file per episode, v3
     episodes cut from shared shards by their metadata timestamps.
 
     ep_indices limits scanning to the sampled episodes (--max-episodes):
@@ -1355,14 +1383,15 @@ def _video_segments(
     read the full episode list for free.
     """
     version = (snap.info or {}).get("codebase_version")
-    out: list[tuple[str, str, Path, float | None, float | None]] = []
+    out: list[tuple[str, str, int, Path, float | None, float | None]] = []
     if snap.episodes is None:
         return out
     scanned = _VideoDirectoryScan()
     for key in keys:
         if version == "v3.0":
             for ep in snap.episodes:
-                if ep_indices is not None and ep.get("episode_index") not in ep_indices:
+                idx = ep.get("episode_index")
+                if not isinstance(idx, int) or (ep_indices is not None and idx not in ep_indices):
                     continue
                 c = ep.get(f"videos/{key}/chunk_index")
                 f = ep.get(f"videos/{key}/file_index")
@@ -1371,7 +1400,7 @@ def _video_segments(
                 path = _v3_video_path(snap.root, key, c, f)
                 if scanned.is_file(path):
                     start, end = _video_span(ep, key) or (None, None)
-                    out.append((key, f"{path.name} ep {ep.get('episode_index')}", path, start, end))
+                    out.append((key, f"{path.name} ep {idx}", idx, path, start, end))
         else:
             for ep in snap.episodes:
                 if ep_indices is not None and ep.get("episode_index") not in ep_indices:
@@ -1379,15 +1408,14 @@ def _video_segments(
                 idx = ep.get("episode_index", -1)
                 path = _v2_video_path(snap.root, key, idx)
                 if scanned.is_file(path):
-                    out.append((key, f"ep {idx}", path, None, None))
+                    out.append((key, f"ep {idx}", idx, path, None, None))
     return out
 
 
 def check_video_content(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
-    """Full-decode content scan: frozen frames, mid-file black, covered
-    lens, over-exposure, persistent blur. OFF by default — a profile must
-    opt in (any config entry for this check enables it), because a full
-    decode is minutes per GB, not the seconds a gate can afford.
+    """Scan decoded video for content defects and optional flicker warnings.
+
+    Disabled by default because this check decodes every frame it scans.
     """
     if snap.metadata_only:
         return _skip("video_content", "metadata-only run (use --full)")
@@ -1417,62 +1445,128 @@ def check_video_content(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
         return _video_storage_failure("video_content", exc)
     if not segs:
         return _skip("video_content", "no present video segments to decode")
-    decoded: dict[Path, dict | Exception | None] = {}
-    for _key, _label, path, _a, _b in segs:
-        if path not in decoded:
-            decoded[path] = _safe_probe(_decode_content_measures, path)
+    scan_flicker = cfg.get("flicker_enabled", False)
+    # Group only the segment descriptors. Release pixel measurements after
+    # the final episode in a shard instead of retaining every video in RAM.
+    segs.sort(key=lambda segment: segment[3])
+    current: Path | None = None
+    m: dict | Exception | None = None
     problems: list[str] = []
+    issues: list[dict] = []
+    flicker_hits: list[dict[str, Any]] = []
+    ignored_positions = set(cfg.get("frozen_ignore", []))
+    frozen_counts = {"prefix": 0, "suffix": 0, "mid": 0}
+    ignored = 0
+    flicker_scanned = 0
     is_v3 = snap.info.get("codebase_version") == "v3.0"
-    for key, label, path, a, b in segs:
-        m = decoded.get(path)
+    for key, label, idx, path, a, b in segs:
+        location = {
+            "camera": key,
+            "episode": idx,
+            "video": str(path.relative_to(snap.root)),
+            "video_offset_s": a or 0.0,
+        }
+        if path != current:
+            current = path
+            m = _safe_probe(partial(_decode_content_measures, flicker=scan_flicker), path)
+            if isinstance(m, dict) and any(b1 < a1 for a1, b1 in pairwise(m["t"])):
+                m = ValueError("nonmonotonic presentation timestamps")
         if m is None or isinstance(m, Exception) or not m["t"]:
+            issues.append({**location, "kind": "undecodable", "message": "undecodable"})
             problems.append(f"{key}: {label} undecodable")
             continue
         if is_v3:
             if a is None or b is None:
+                issues.append(
+                    {**location, "kind": "timestamps", "message": "invalid video timestamps"}
+                )
                 problems.append(f"{key} {label}: invalid video timestamps")
                 continue
-            tt = np.asarray(m["t"], dtype=float)
-            mask = (tt >= a - 1e-6) & (tt < b - 1e-6)
-            if not mask.any():
+            # Slice the original lists before conversion. Rebuilding full
+            # arrays per episode makes shared-shard processing quadratic.
+            start, stop = bisect_left(m["t"], a - 1e-6), bisect_left(m["t"], b - 1e-6)
+            if start >= stop:
+                issues.append(
+                    {
+                        **location,
+                        "kind": "empty",
+                        "message": f"no decoded frames in [{a:g}, {b:g})s",
+                    }
+                )
                 problems.append(f"{key} {label}: no decoded frames in [{a:g}, {b:g})s")
                 continue
-            lt = np.asarray(m["lap_t"], dtype=float)
-            lmask = (lt >= a - 1e-6) & (lt < b - 1e-6)
-            seg = {"t": (tt[mask] - a).tolist(), "lap_t": (lt[lmask] - a).tolist()}
-            seg["lap"] = np.asarray(m["lap"])[lmask].tolist()
-            # per-frame series slice on the frame mask; lap is sampled every
-            # BLUR_EVERY frames and gets its own mask above
-            seg["lap99"] = np.asarray(m["lap99"])[lmask].tolist()
-            for k2 in ("mean", "std", "dark", "mad", "ident", "exact"):
-                seg[k2] = np.asarray(m[k2])[mask].tolist()
+            frames = slice(start, stop)
+            lap = slice(bisect_left(m["lap_t"], a - 1e-6), bisect_left(m["lap_t"], b - 1e-6))
+            seg = {k: m[k][frames] for k in ("mean", "std", "dark", "mad", "ident", "exact")}
+            seg["t"] = [t - a for t in m["t"][frames]]
+            seg["lap99"] = m["lap99"][lap]
+            if scan_flicker:
+                seg["flicker_t"] = [t - a for t in m["flicker_t"][frames]]
+                seg["flicker_luma"] = m["flicker_luma"][frames]
         else:
             seg = m
-        for p in _content_problems(seg, cfg):
-            problems.append(f"{key} {label}: {p}")
-    # position-aware frozen policy: prefix/suffix stalls are collection-side
-    # redundancy (post-reset hold, post-success tail), not content faults —
-    # profiles can list them in frozen_ignore to keep them visible in the
-    # count but out of the verdict. Counted per position either way so a
-    # flood of edge stalls cannot hide the mid-episode ones in the report.
-    ignore = {str(x) for x in cfg.get("frozen_ignore", [])}
-    frozen_counts = {"prefix": 0, "suffix": 0, "mid": 0}
-    kept: list[str] = []
-    ignored = 0
-    for line in problems:
-        fm = re.match(r"frozen\[(prefix|suffix|mid)\]", line.split(": ", 1)[-1])
-        if fm:
-            frozen_counts[fm.group(1)] += 1
-            if fm.group(1) in ignore:
-                ignored += 1
-                continue
-        kept.append(line)
-    details: dict[str, Any] = {"frozen_by_position": frozen_counts}
+        defects: list[dict] = []
+        _content_problems(seg, cfg, spans=defects)
+        for defect in defects:
+            kind = defect["kind"]
+            if kind.startswith("frozen["):
+                pos = kind[7:-1]
+                frozen_counts[pos] += 1
+                if pos in ignored_positions:
+                    ignored += 1
+                    continue
+            problems.append(f"{key} {label}: {defect['message']}")
+            issues.append({**location, **defect})
+        if scan_flicker:
+            spans, windows = detect_flicker(
+                np.asarray(seg["flicker_t"]),
+                np.asarray(seg["flicker_luma"]),
+                min_hz=cfg.get("flicker_min_hz", 3.0),
+                min_rms=cfg.get("flicker_min_rms", 4.0),
+                window_s=cfg.get("flicker_window_s", 2.0),
+            )
+            flicker_scanned += bool(windows)
+            for span in spans:
+                flicker_hits.append(
+                    {
+                        **location,
+                        "start_s": round(span.start_s, 3),
+                        "end_s": round(span.end_s, 3),
+                        "frequency_hz": round(span.frequency_hz, 2),
+                        "brightness_rms": round(span.brightness_rms, 2),
+                    }
+                )
+    details: dict[str, Any] = {"frozen_by_position": frozen_counts, "issues": issues}
     if ignored:
         details["frozen_ignored"] = ignored
-    if kept:
+    if scan_flicker:
+        details.update(
+            flicker=flicker_hits,
+            flicker_count=len(flicker_hits),
+            flicker_segments_scanned=flicker_scanned,
+            flicker_segments_unassessed=len(segs) - flicker_scanned,
+        )
+    if problems:
         return _fail(
-            "video_content", f"{len(kept)} content problem(s)", problems=kept[:10], **details
+            "video_content",
+            f"{len(problems)} content problem(s)",
+            problems=problems[:10],
+            **details,
+        )
+    if flicker_hits:
+        first = flicker_hits[0]
+        return _warn(
+            "video_content",
+            f"{len(flicker_hits)} suspected flicker span(s); "
+            f"{first['camera']} ep {first['episode']} "
+            f"{first['start_s']:.2f}-{first['end_s']:.2f}s ({first['frequency_hz']:.2f} Hz)",
+            **details,
+        )
+    if scan_flicker and not flicker_scanned:
+        return _ok(
+            "video_content",
+            "other content checks passed; flicker unassessed (no usable sampling window)",
+            **details,
         )
     if frozen_counts != {"prefix": 0, "suffix": 0, "mid": 0}:
         return _ok(
@@ -1483,7 +1577,7 @@ def check_video_content(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
     return _ok(
         "video_content",
         f"{len(segs)} segment(s) scanned, content clean",
-        frozen_by_position=frozen_counts,
+        **details,
     )
 
 

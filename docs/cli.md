@@ -1,6 +1,8 @@
 # CLI reference
 
 ```
+tailor batch PATH...     check a list of local datasets
+tailor sync EVENTS.csv   compare matched physical-event timestamps
 tailor check PATH        run the acceptance suite (read-only)
 tailor filter PATH       drop episodes, auto re-check the output
 tailor run RECIPE        preview or apply a versioned YAML recipe
@@ -11,7 +13,7 @@ tailor datasheet PATH    generate a delivery document
 tailor version           print the installed version
 ```
 
-PATH is any of: a local dataset directory, a `.zip` archive (wrapper
+For `check`, PATH can be a local dataset directory, a `.zip` archive (wrapper
 directories are peeled), or a Hugging Face repo id — `lerobot/pusht`
 (latest format), `lerobot/pusht@v2.1` (pinned revision). Remote paths default
 to a metadata-only pull (`meta/*`, seconds, cached under `~/.cache/tailor-hf/`);
@@ -22,7 +24,7 @@ Every command exits **0** on success, **2** when the input is unreadable.
 ## check
 
 ```bash
-tailor check PATH [--profile FILE] [--json] [--markdown FILE]
+tailor check PATH [--profile FILE] [--json] [--markdown FILE] [--html FILE]
                   [--fail-on-warn] [--fail-on-skip] [--max-episodes N [--sample first|last]]
                   [--full | --metadata-only] [--io-timeout SECONDS]
 ```
@@ -31,6 +33,7 @@ tailor check PATH [--profile FILE] [--json] [--markdown FILE]
 | --- | --- |
 | `--profile FILE` | apply a YAML acceptance profile (see [configuration.md](configuration.md)) |
 | `--json` | emit machine-readable JSON on stdout |
+| `--html FILE` | create a searchable local review page outside the dataset. The file must be new and end in .html |
 | `--markdown FILE` | write a PR/dataset-card friendly report |
 | `--fail-on-warn` | treat WARN as failure for the exit code (strict CI gate) |
 | `--fail-on-skip` | exit **3** when any check was SKIPped — a remote meta-only run leaves file-dependent checks unjudged, and a green exit there is not a full pass |
@@ -77,6 +80,57 @@ Metadata-only runs skip file checks. Local inputs and remote runs with
 
 Input loading and check progress go to stderr as each stage starts. With
 `--json`, the completed suite writes its report to stdout.
+
+### Inspect video findings
+
+```bash
+tailor check ./source -p examples/video-review.yaml --html review.html --json > report.json
+```
+
+Open the HTML on the same machine. Search by episode, camera, or issue.
+The page includes all checks and links to local MP4 files with media time fragments.
+Browser support for seeking varies. Times shown in the table are relative to the episode.
+For a shared shard, add `video_offset_s` to get the file position. The report includes
+local paths. Keep it private if those are sensitive. A suspect flicker span alone
+does not automatically select a trajectory for removal.
+
+## batch
+
+```bash
+tailor batch ./day1 ./day2 --jobs 2 --io-timeout 120 --json > batch.json
+```
+
+Supply one or more local dataset paths. Each check runs in a separate process.
+`--jobs` limits concurrency (1 by default, up to 16). The timeout applies to
+each dataset independently. A failed check does not cancel later inputs.
+`--metadata-only`, `--profile`, `--fail-on-warn` and `--fail-on-skip` apply to every input.
+Results preserve input order and include individual exit codes. The combined
+exit code prioritizes timeout (124), input or process errors (2), rejection (1),
+incomplete checks (3), then acceptance (0).
+
+## sync
+
+```bash
+tailor sync examples/events.csv --reference ego --tolerance-ms 20 --json
+```
+
+Use one CSV row per stream and physical event. The required columns are
+`stream,event_id,timestamp_s`. Match the same event across devices, such as an
+LED edge, and convert readings to seconds on a common time base before comparison.
+Row order is irrelevant. Duplicate event IDs within a stream are invalid.
+
+Offset in milliseconds is 1000 times the stream timestamp minus the reference
+timestamp in seconds. Positive means the stream reports a later time. The report
+lists individual offsets, median signed offset, absolute p95 and maximum, and
+the slope of signed offsets versus reference time in parts per million (ppm).
+The estimate uses ordinary least squares. Two matches permit a slope but give
+no independent validation. Supply your own tolerance. The example is synthetic.
+The command measures the supplied events only. It cannot infer exposure time,
+claim hardware synchronization or repair clocks from nominal FPS.
+
+Any absolute offset above tolerance or nonmonotonic stream fails (1).
+Missing events, extra events or fewer than two matches return incomplete (3)
+unless another stream fails. Invalid inputs exit 2.
 
 ## filter
 
@@ -142,6 +196,34 @@ source and output checks, and hashes of the recipe and effective profile.
 The output ledger records those hashes, the source, and the planned removals.
 Exit **1** means the plan cannot be applied or the output failed recheck.
 An invalid recipe or an unavailable input exits **2**.
+
+### Optional staged repairs and video encoding
+
+```yaml
+version: 1
+dataset: ./source
+output: ./prepared
+clean: {timestamps: true, stats: true}
+reencode: {crf: 18}
+```
+
+Preview with `tailor run recipe.yaml --json`. Add `--apply` to filter into a
+temporary directory, run the selected repairs, encode the videos, then recheck
+before publishing. Both operations default to off. Requested timestamp and
+statistics repairs defer the corresponding source failures to the recheck.
+Other selection rules still apply. Use timestamp rebuilding only when the
+intended clock is frame index divided by FPS. This loses irregular timing.
+Numeric statistics are computed before video encoding. Image statistics are
+not regenerated. The output ledger and JSON include operation counts.
+
+Encoding uses H.264 with YUV 4:2:0. CRF is an integer from 0 to 51.
+Larger values generally reduce quality and file size. Use this only for a
+delivery copy. It does not correct flicker. Each MP4 must contain one
+unrotated video stream with even dimensions and zero-based constant frame
+cadence. Audio and additional streams are rejected. The encoder verifies
+dimensions, frame count, rate and presentation timestamps by decoding the output.
+The preview does not test codec support. A failed operation discards the staged
+output and leaves the original data in place.
 
 ## clean
 

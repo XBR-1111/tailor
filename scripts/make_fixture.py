@@ -45,6 +45,7 @@ CORRUPTIONS = (
     "video-blackout",  # video starts black (lens cap on / camera never started)
     "video-freeze",  # mid-video repeated frames (deep content check only)
     "video-blur",  # defocused lens: smooth gradient frames, no sharp edges
+    "video-flicker",  # coherent three-frame brightness cycle in episode 1
     "zero-variance",  # state dim 0 frozen at a constant (dead sensor)
     "schema-drop",  # v2 only: episode 1 parquet loses the observation.state column
     "dropped-frames",  # episode 0 loses frames 8-10: holes in frame_index, rows<length
@@ -271,6 +272,7 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
         black_prefix: int = 0,
         freeze_range: tuple[int, int] | None = None,
         blur: bool = False,
+        flicker_range: range = range(0),
     ) -> None:
         container = av.open(str(path), mode="w")
         stream = container.add_stream("libx264", rate=rate)
@@ -294,6 +296,9 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
                         blur1d = lambda m, k=k: np.convolve(m, k, mode="same")  # noqa: E731
                         f = np.apply_along_axis(blur1d, axis, f)
                     arr = np.clip(f, 0, 255).astype(np.uint8)
+                if i in flicker_range:
+                    delta = (24, -12, -12)[i % 3]
+                    arr = np.clip(arr.astype(np.int16) + delta, 0, 255).astype(np.uint8)
                 frozen_arr = arr
             frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
             for packet in stream.encode(frame):
@@ -327,6 +332,9 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
                 black_prefix=black,
                 freeze_range=freeze,
                 blur=(corrupt == "video-blur" and ep == 0),
+                flicker_range=range(EP_LENGTH)
+                if corrupt == "video-flicker" and ep == 1
+                else range(0),
             )
         if corrupt == "missing-video":
             (vdir / "episode_000001.mp4").unlink()
@@ -356,6 +364,9 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
             black_prefix=black,
             freeze_range=freeze,
             blur=corrupt == "video-blur",
+            flicker_range=range(EP_LENGTH, 2 * EP_LENGTH)
+            if corrupt == "video-flicker"
+            else range(0),
         )
         if corrupt == "missing-video":
             (vdir / "file-000.mp4").unlink()

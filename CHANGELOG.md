@@ -7,6 +7,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Batch checks with isolated workers and per-dataset deadlines.
+- Matched-event CSV timing diagnostics with offsets and estimated clock drift.
+- Optional video flicker warnings, structured video spans and local HTML review.
+- Staged v3 recipe repairs and H.264 re-encoding with frame timestamp verification.
 - Local `check --metadata-only` preflight and JSON scope with episode counts.
 - Repeatable local benchmarks with `scripts/bench.py --dataset PATH`.
 

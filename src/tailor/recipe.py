@@ -33,6 +33,9 @@ class Recipe:
     dedupe: bool
     drop_episodes: set[int]
     min_length: int | None
+    clean_stats: bool = False
+    clean_timestamps: bool = False
+    crf: int | None = None
 
 
 def _mapping(value: Any, name: str, keys: set[str]) -> dict:
@@ -62,7 +65,9 @@ def load_recipe(path: Path) -> Recipe:
     except yaml.YAMLError as exc:
         raise ValueError(f"invalid recipe YAML: {exc}") from exc
     recipe = _mapping(
-        raw, "recipe", {"version", "dataset", "output", "profile", "checks", "filter"}
+        raw,
+        "recipe",
+        {"version", "dataset", "output", "profile", "checks", "filter", "clean", "reencode"},
     )
     if type(recipe.get("version")) is not int or recipe["version"] != 1:
         raise ValueError("recipe.version must be 1")
@@ -90,6 +95,15 @@ def load_recipe(path: Path) -> Recipe:
     min_length = filters.get("min_length")
     if min_length is not None and (type(min_length) is not int or min_length < 1):
         raise ValueError("filter.min_length must be a positive integer")
+    clean = _mapping(recipe.get("clean", {}), "clean", {"stats", "timestamps"})
+    if any(type(value) is not bool for value in clean.values()):
+        raise ValueError("clean.stats and clean.timestamps must be boolean")
+    crf = None
+    if "reencode" in recipe:
+        encoding = _mapping(recipe["reencode"], "reencode", {"crf"})
+        crf = encoding.get("crf")
+        if type(crf) is not int or not 0 <= crf <= 51:
+            raise ValueError("reencode.crf must be an integer between 0 and 51")
     return Recipe(
         path,
         hashlib.sha256(content).hexdigest(),
@@ -101,6 +115,9 @@ def load_recipe(path: Path) -> Recipe:
         dedupe,
         set(explicit),
         min_length,
+        clean.get("stats", False),
+        clean.get("timestamps", False),
+        crf,
     )
 
 
@@ -125,17 +142,27 @@ def run_recipe(recipe: Recipe, *, apply: bool = False) -> tuple[dict[str, Any], 
         if not snap.readable or (snap.info or {}).get("codebase_version") != "v3.0":
             raise ValueError("recipe requires a readable LeRobot v3.0 dataset")
         findings = run_all(snap, profile=recipe.profile)
+        # Leave requested repairs for the staged copy, preserving unrelated
+        # failures for episode selection and the original report for audit.
+        repairs = set()
+        if recipe.clean_timestamps:
+            repairs.add("timestamps")
+        if recipe.clean_stats:
+            repairs.add("stats_recompute")
+        selection = [r for r in findings if r.name not in repairs]
         decision = collect_drops(
             snap,
             explicit=recipe.drop_episodes,
             min_length=recipe.min_length,
             dedupe=recipe.dedupe,
-            from_check=findings if recipe.from_check else None,
+            from_check=selection if recipe.from_check else None,
             drop_warn=recipe.drop_warn,
         )
-        plan = FilterPlan(decision, findings)
+        plan = FilterPlan(decision, selection)
         plan_json = plan.as_dict(source, recipe.output)
         plan_json["dataset"] = recipe.dataset
+        plan_json["clean"] = {"stats": recipe.clean_stats, "timestamps": recipe.clean_timestamps}
+        plan_json["reencode"] = None if recipe.crf is None else {"codec": "h264", "crf": recipe.crf}
         profile_digest = hashlib.sha256(
             json.dumps(recipe.profile, sort_keys=True).encode()
         ).hexdigest()
@@ -174,6 +201,32 @@ def run_recipe(recipe: Recipe, *, apply: bool = False) -> tuple[dict[str, Any], 
                 shutil.copytree(
                     source, staged, symlinks=True, ignore=shutil.ignore_patterns(".cache")
                 )
+            if staged.is_symlink() or any(p.is_symlink() for p in staged.rglob("*")):
+                raise ValueError("refusing to modify a staged dataset with symbolic links")
+            operations: dict[str, Any] = {}
+            if repairs:
+                from tailor.cleaning import apply_clean
+                from tailor.expectations import check_episode_files, check_fps
+
+                candidate = load_snapshot(staged)
+                if not candidate.readable or check_episode_files(candidate).status == Status.FAIL:
+                    raise ValueError("clean requires complete readable frame files")
+                if recipe.clean_timestamps and check_fps(candidate).status == Status.FAIL:
+                    raise ValueError("timestamp repair requires valid fps")
+                report = apply_clean(
+                    candidate, stats=recipe.clean_stats, timestamps=recipe.clean_timestamps
+                )
+                operations["clean"] = {
+                    "stats_rewritten": report.stats_rewritten,
+                    "timestamp_files": len(report.timestamp_files),
+                    "timestamp_rows": report.timestamp_rows,
+                }
+                del candidate
+            if recipe.crf is not None:
+                from tailor.transcode import encode_staged
+
+                operations["reencode"] = encode_staged(staged, recipe.crf)
+            result["operations"] = operations
             output_snap = load_snapshot(staged)
             recheck = run_all(output_snap, profile=recipe.profile)
             result["output_checks"] = [asdict(item) for item in recheck]
@@ -187,6 +240,7 @@ def run_recipe(recipe: Recipe, *, apply: bool = False) -> tuple[dict[str, Any], 
                 return result, 1
             event = event_for_filter(source, snap, decision.drop, staged)
             event["recipe"] = record
+            event["operations"] = operations
             append_event(staged, event)
             if target.exists() or target.is_symlink():
                 raise FileExistsError(f"output already exists: {target}")

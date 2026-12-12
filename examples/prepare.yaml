@@ -1,0 +1,9 @@
+version: 1
+dataset: ./source
+output: ./prepared
+clean:
+  timestamps: true
+  stats: true
+# Optional lossy video conversion. Remove this section to preserve the input videos.
+reencode:
+  crf: 18

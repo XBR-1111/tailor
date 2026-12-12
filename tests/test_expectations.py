@@ -603,3 +603,31 @@ def test_multi_task_v3_loads_and_checks_run(tmp_path: Path) -> None:
     assert snap.episodes is not None and len(snap.episodes) == 3
     st = {r.name: r.status for r in run_all(snap)}
     assert "frame_continuity" in st  # the suite ran end-to-end
+
+
+@pytest.mark.parametrize("fmt", ["v2.1", "v3.0"])
+def test_video_flicker_warns_only_for_affected_episode(tmp_path: Path, fmt: str) -> None:
+    from tailor.expectations import check_video_content
+    from tailor.profile import parse_profile
+
+    ds = make_fixture(tmp_path, "video-flicker", fmt=fmt)
+    snap = load_snapshot(ds)
+    assert check_video_content(snap, {"enabled": True}).status == Status.PASS
+    profile = parse_profile(
+        {"checks": {"video_content": {"enabled": True, "flicker_enabled": True}}}
+    )
+    result = next(r for r in run_all(snap, profile) if r.name == "video_content")
+    assert result.status == Status.WARN
+    assert result.details["flicker_count"] == 1
+    hit = result.details["flicker"][0]
+    assert hit["camera"] == "observation.images.top"
+    assert hit["episode"] == 1
+    assert hit["start_s"] == pytest.approx(0.0)
+    assert hit["end_s"] == pytest.approx(1.9)
+    assert hit["frequency_hz"] == pytest.approx(10 / 3, abs=0.15)
+
+    first_only = load_snapshot(ds, max_episodes=1, sample="first")
+    clean = check_video_content(first_only, profile["video_content"])
+    assert clean.status == Status.PASS
+    assert clean.details["flicker_segments_scanned"] == 1
+    assert clean.details["flicker_count"] == 0

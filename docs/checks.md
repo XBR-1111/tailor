@@ -21,7 +21,7 @@ work in either direction (see configuration.md).
 
 | can WARN and FAIL | only WARN natively |
 | --- | --- |
-| `fps`, `episode_lengths`, `timestamps`, `portability` | `action_quality`, `zero_variance`, `duplicate_episodes`, `video_sync` |
+| `fps`, `episode_lengths`, `timestamps`, `portability`, `video_content` | `action_quality`, `zero_variance`, `duplicate_episodes`, `video_sync` |
 
 All other checks fail closed (FAIL on any finding); promote the WARN-only
 checks to hard rejects with `severity: fail`.
@@ -158,7 +158,7 @@ file: a black opening (lens cap on, camera started late) or black closing
 Reproduce: `--corrupt video-blackout`.
 
 **`video_content`** — the deep scan, **OFF by default** (full decode, minutes
-per GB — enable with `video_content: {enabled: true}`). Five defect classes:
+per GB — enable with `video_content: {enabled: true}`). Content findings:
 
 | class | signal |
 | --- | --- |
@@ -168,6 +168,23 @@ per GB — enable with `video_content: {enabled: true}`). Five defect classes:
 | over-exposure | mean > 245 with std < 10, ≥1 s |
 | blur | \|Laplacian\| p99 below `blur_p99` for ≥`blur_cover` of the segment — a working camera sees something sharp at some point; only a broken or dirty lens is edge-free throughout. Variance-based per-span detection was abandoned after a real wrist camera produced 404 false positives (a close-up against a plain surface is legitimately flat) |
 
+Optional flicker screening uses the same decode. Enable it with
+`video_content: {enabled: true, flicker_enabled: true}`. It warns when most of
+the frame brightens and darkens together in a sustained cycle. Each flagged
+window needs at least 12 frames, four cycles and a sufficiently regular
+presentation timestamp cadence. Shorter episodes may be analyzed using all
+available frames. The estimated frequency is the visible frequency in the
+recording and can be aliased by the camera's sampling rate. Local or static
+rolling-shutter bands are outside this detector's scope. Repeated whole-frame
+changes from the scene can also trigger warnings, so review flagged spans.
+
+With `--json`, `video_content.details.flicker` lists all flagged spans with camera,
+episode index, episode-relative times, observed frequency in Hz and RMS
+brightness change in 8-bit grayscale levels. The counts include all spans
+and show how many video segments could and could not be assessed. A flicker
+finding produces WARN unless another content problem already produces FAIL.
+Reproduce with `--corrupt video-flicker`.
+
 v3 shards are decoded once; each episode is judged on its metadata timestamp
 segment. Segments that select no decoded frames fail. Reproduce:
 `--corrupt video-freeze` (12 repeated frames mid-episode).
@@ -176,7 +193,7 @@ segment. Segments that select no decoded frames fail. Reproduce:
 for one episode agree within `tolerance` seconds. v2.x has no per-camera
 timestamps in metadata, so this check SKIPs there — the v2 substitutes are
 `video_streams` frame-count accounting and the deep `video_content` scan.
-Catches stereo rigs without hardware sync before they reach training. Reproduce: `--corrupt video-desync`
+Use `tailor sync` with matched events to test timing beyond metadata boundaries. Reproduce: `--corrupt video-desync`
 (second camera's `to_timestamp` drifts 0.3 s in episode 1; the video file
 itself stays well-formed so only this check fires).
 

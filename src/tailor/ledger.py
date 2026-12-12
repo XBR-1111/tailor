@@ -111,6 +111,17 @@ def render_ledger(events: list[dict]) -> str:
                 + ", ".join(f"ep{k} ({v[0]})" for k, v in list(drops.items())[:5])
                 + ("…" if len(drops) > 5 else "")
             )
+            operations = ev.get("operations", {})
+            if clean := operations.get("clean"):
+                lines.append(
+                    f"  clean  stats={clean['stats_rewritten']}, "
+                    f"{clean['timestamp_rows']} corrected timestamp(s)"
+                )
+            if video := operations.get("reencode"):
+                lines.append(
+                    f"  reencode  {video['codec']} CRF {video['crf']}, "
+                    f"{video['files']} video(s), {video['frames']} frames"
+                )
         elif ev.get("op") == "clean":
             what = ev.get("rewrote", [])
             parts = []

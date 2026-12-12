@@ -78,6 +78,12 @@ def test_out_of_bounds_intervals_fail_stream_and_deep_checks(video_dataset: Path
     assert streams.details["episodes"] == [0, 1, 2]
     assert content.status == Status.FAIL
     assert "ep 0: no decoded frames in [3600, 3602)s" in content.details["problems"][0]
+    from tailor.review import review_html
+
+    page = review_html(snap.root, [content], "test")
+    assert "No playable interval" in page
+    assert "no decoded frames in [3600, 3602)s" in page
+    assert 'href="file:' not in page
 
 
 def test_shared_short_shard_attributes_only_out_of_bounds_episode(

@@ -51,6 +51,9 @@ def check(
         help="Preflight metadata without loading frame data or inspecting videos.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+    html: Path | None = typer.Option(
+        None, "--html", help="Write a searchable local review report."
+    ),
     markdown: Path | None = typer.Option(
         None,
         "--markdown",
@@ -101,6 +104,7 @@ def check(
         for flag, value in (
             ("--profile", profile),
             ("--markdown", markdown),
+            ("--html", html),
             ("--max-episodes", max_episodes),
         ):
             if value is not None:
@@ -143,6 +147,9 @@ def check(
         except ProfileError as e:
             input_error(f"invalid profile: {e}")
             raise typer.Exit(code=2) from e
+    if html and markdown and html.resolve() == markdown.resolve():
+        input_error("--html and --markdown must use different output files")
+        raise typer.Exit(2)
     if metadata_only and (full or max_episodes is not None):
         input_error("--metadata-only cannot be combined with --full or --max-episodes")
         raise typer.Exit(code=2)
@@ -200,6 +207,17 @@ def check(
     elif max_episodes is not None:
         count = f"{len(snap.frames)}/{len(snap.episodes or [])}"
         label += f" ({sample} sample, frames loaded for {count} episodes)"
+    if html is not None:
+        from tailor.review import review_html
+
+        try:
+            if html.resolve().is_relative_to(root.resolve()) or html.suffix.lower() != ".html":
+                raise ValueError("choose an .html file outside the dataset")
+            with html.open("x", encoding="utf-8") as file:
+                file.write(review_html(root, results, label))
+        except (ValueError, OSError) as exc:
+            input_error(f"cannot create review: {exc}")
+            raise typer.Exit(2) from exc
     if json_output:
         typer.echo(render_json(results, str(path), scope=scope))
     else:
@@ -375,6 +393,11 @@ def run(
         typer.echo(
             f"{result['status'].upper()} · keep {len(plan['keep'])}, drop {len(plan['drop'])}"
         )
+        for repair, enabled in plan["clean"].items():
+            if enabled:
+                typer.echo(f"  clean {repair}")
+        if plan["reencode"]:
+            typer.echo(f"  reencode H.264 CRF {plan['reencode']['crf']}")
         for item in plan["drop"]:
             typer.echo(f"  drop ep {item['episode_index']}: {', '.join(item['reasons'])}")
         for item in result["output_checks"] or result["source_checks"]:
@@ -579,6 +602,81 @@ def datasheet(
     else:
         output.write_text(text)
         console.print(f"datasheet written: {output}")
+
+
+@app.command()
+def sync(
+    events: Path = typer.Argument(..., help="CSV of matched physical events in seconds."),
+    reference: str = typer.Option(..., "--reference", help="Reference stream name."),
+    tolerance_ms: float = typer.Option(..., "--tolerance-ms", min=0),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Measure clock offsets and drift relative to a reference stream."""
+    from tailor.sync import diagnose
+
+    try:
+        report = diagnose(events, reference, tolerance_ms)
+    except (ValueError, OSError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from exc
+    if json_output:
+        typer.echo(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+
+        def display(value: float | None) -> str:
+            return "n/a" if value is None else f"{value:.3f}"
+
+        for row in report["streams"]:
+            typer.echo(
+                f"{row['stream']}  {row['status']}  matched={row['matched']} "
+                f"max={display(row['max_abs_ms'])} ms  drift={display(row['drift_ppm'])} ppm  "
+                f"missing={len(row['missing'])} extra={len(row['extra'])}"
+            )
+    states = {row["status"] for row in report["streams"]}
+    raise typer.Exit(1 if "FAIL" in states else 3 if "INCOMPLETE" in states else 0)
+
+
+@app.command()
+def batch(
+    paths: list[Path] = typer.Argument(..., help="Dataset directories in reporting order."),
+    jobs: int = typer.Option(1, "--jobs", min=1, max=16),
+    profile: Path | None = typer.Option(None, "--profile", "-p"),
+    io_timeout: int | None = typer.Option(None, "--io-timeout", min=1),
+    metadata_only: bool = typer.Option(False, "--metadata-only"),
+    fail_on_warn: bool = typer.Option(False, "--fail-on-warn"),
+    fail_on_skip: bool = typer.Option(False, "--fail-on-skip"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Check multiple local datasets, continuing after failures."""
+    from tailor.batch import batch_check
+
+    options = [
+        flag
+        for flag, on in (
+            ("--metadata-only", metadata_only),
+            ("--fail-on-warn", fail_on_warn),
+            ("--fail-on-skip", fail_on_skip),
+        )
+        if on
+    ]
+    if io_timeout:
+        options.append(f"--io-timeout={io_timeout}")
+    if profile:
+        options.append(f"--profile={profile}")
+    report = batch_check([path.absolute() for path in paths], jobs, options)
+    if json_output:
+        typer.echo(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        for row in report["results"]:
+            failures = [r["name"] for r in row.get("checks", []) if r["status"] in ("WARN", "FAIL")]
+            typer.echo(
+                f"exit {row['exit_code']}  {row['dataset']}  "
+                f"{row.get('error') or ', '.join(failures)}"
+            )
+        typer.echo(f"{report['accepted']}/{report['total']} accepted")
+    for key, code in (("timed_out", 124), ("errors", 2), ("rejected", 1), ("incomplete", 3)):
+        if report[key]:
+            raise typer.Exit(code)
 
 
 if __name__ == "__main__":

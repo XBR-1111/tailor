@@ -14,13 +14,26 @@ tailor is a data-refinement pipeline for robot learning datasets (LeRobot **v2.0
 
 - **Accept** — verify incoming distributed datasets: format-version compliance, metadata-vs-data consistency ("does the package match the label"), transfer integrity, dims and stats vs your training config
 - **Cut** — episode-level filtering (frame-level issues escalate to episode removal to preserve action-chunk coherence)
-- **Sew** — deterministic cleaning only: timestamp rebuild, stats recompute. No imputation, no video re-encode (planned — see roadmap)
+- **Sew** — deterministic cleaning only: timestamp rebuild, stats recompute. Recipes also support optional H.264 encoding.
 - **Re-check** — cleaned output must pass the acceptance suite again before release
 - **Register** — provenance ledger: source version, dropped episodes + why, recipe hash
 
 Declarative recipes (YAML) in git; every dataset is reproducible and auditable.
 
 *tailor-made datasets for your training.*
+
+## Try the development checkout
+
+```bash
+uv run tailor batch ./day1 ./day2 --jobs 2 --io-timeout 120 --json
+uv run tailor check ./source -p examples/video-review.yaml --html review.html
+uv run tailor sync examples/events.csv --reference ego --tolerance-ms 20
+```
+
+Search the local review page for video defects and whole-frame flicker.
+The synchronization example uses synthetic events and an illustrative tolerance.
+See the [recipe example](examples/prepare.yaml) for staged numeric repairs and
+optional H.264 encoding, and the [CLI reference](docs/cli.md) for constraints.
 
 ## Quickstart
 
@@ -239,7 +252,7 @@ expected under `--max-episodes`), plus the SKIP-is-not-a-pass trap.
 | video_files | declared video streams missing on disk (v2 per-episode files, v3 shard pointers) |
 | video_streams | undecodable video; frame count vs episode lengths; resolution vs declared shape; container fps vs declared fps; header duration vs decodable content (truncated recordings); rotation metadata; interlaced streams |
 | video_black | black openings/closings — lens cap left on, camera that never started (decodes only the first/last frames of each file) |
-| video_content | **deep scan, OFF by default**: full decode per video, flags frozen frames (double threshold: near-identical run + ≥25% bit-exact), mid-file black, covered lens, over-exposure, persistent blur (Laplacian vs dataset baseline, motion excluded). Enable with `video_content: {enabled: true}` in a profile |
+| video_content | **deep scan, OFF by default**: full decode per video, flags frozen frames (double threshold: near-identical run + ≥25% bit-exact), mid-file black, covered lens, over-exposure, persistent blur (Laplacian vs dataset baseline, motion excluded). Enable with `video_content: {enabled: true}` in a profile. Add `flicker_enabled: true` to flag periodic whole-frame brightness changes |
 | video_sync | cross-camera from/to timestamp drift in one episode (v3.0 metadata; stereo rigs without hardware sync) |
 | zero_variance | dims that never move (std < eps): normalization would divide by zero |
 | schema_consistency | column sets/dtypes drifting across episodes |

@@ -19,6 +19,7 @@ file must fail fast, not silently keep a default that was meant to change.
 
 import math
 from pathlib import Path
+from sys import float_info
 
 import yaml
 
@@ -44,6 +45,10 @@ DEFAULTS: dict = {
         "blur_p99": 40.0,
         "black_onset": 40.0,
         "blur_cover": 0.95,
+        "flicker_enabled": False,
+        "flicker_min_hz": 3.0,
+        "flicker_min_rms": 4.0,
+        "flicker_window_s": 2.0,
     },
     "video_sync": {"tolerance": 0.05},
     "zero_variance": {"eps": 1e-6},
@@ -157,6 +162,14 @@ def parse_profile(raw: object) -> dict:
                 merged["enabled"] = value
             elif key not in defaults:
                 raise ProfileError(f"checks.{name} has no configurable key '{key}'")
+            elif name == "video_content" and key == "flicker_enabled":
+                if not isinstance(value, bool):
+                    raise ProfileError(f"checks.{name}.{key} must be true or false, got {value!r}")
+                merged[key] = value
+            elif name == "video_content" and key.startswith("flicker_"):
+                if type(value) not in (int, float) or not 0 < value <= float_info.max:
+                    raise ProfileError(f"checks.{name}.{key} must be a positive finite number")
+                merged[key] = value
             else:
                 _validate_value(name, key, value)
                 merged[key] = value

@@ -1,0 +1,4 @@
+checks:
+  video_content:
+    enabled: true
+    flicker_enabled: true

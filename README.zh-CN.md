@@ -14,13 +14,28 @@ tailor 是面向机器人学习数据集（LeRobot **v2.0 / v2.1 / v3.0**）的�
 
 - **Accept（验收）**——对分发来的数据集做入库检验：格式版本合规、元数据与数据一致（"货对不对板"）、传输完整性、维度与统计快照对齐训练配置
 - **Cut（裁剪）**——episode 级过滤（帧级问题升级为整条剔除，保住 action chunk 的连续性）
-- **Sew（缝制）**——只做确定性清洗：时戳重建、统计重算。不做插值补帧，视频重编码在路线图上未实现
+- **Sew（缝制）**——只做确定性清洗：时戳重建、统计重算。配方还可选择将视频重编码为 H.264
 - **Re-check（复检）**——清洗产物必须重新通过整套验收才算出厂
 - **Register（登记）**——血缘台账：源版本、剔除了哪些 episode 及原因、配方 hash
 
 配方用声明式 YAML 存进 git；每个数据集可复现、可审计。
 
 *tailor-made datasets for your training.*（为你的训练量身裁衣）
+
+## 在当前源码分支试用新功能
+
+```bash
+uv run tailor batch ./day1 ./day2 --jobs 2 --io-timeout 120 --json
+uv run tailor check ./source -p examples/video-review.yaml --html review.html
+uv run tailor sync examples/events.csv --reference ego --tolerance-ms 20
+```
+
+批量检查会保留每份数据的结果。复核页面可按相机、轨迹和异常类型搜索，并跳到本机视频的对应时间。
+频闪检测只筛查整帧周期性亮度波动。同步示例使用合成事件，20 毫秒仅供演示。
+将 [配方示例](examples/prepare.yaml) 复制到数据目录旁，修改输入输出路径后运行
+`uv run tailor run prepare.yaml` 预览。加 `--apply` 才会向新目录写入清洗和重编码结果。
+重建时间戳会丢失原始采样间隔，重编码也可能降低画质。请按需删除相应配置。
+详见 [命令说明](docs/cli.md)。
 
 ## 快速上手
 
@@ -208,7 +223,7 @@ tailor check /data/dataset --profile my_requirements.yaml
 | video_files | 声明的视频流在磁盘上缺失（v2 按每集文件、v3 按分片指针查） |
 | video_streams | 视频不可解码；帧数与 episode 长度不符；分辨率与声明 shape 不符；容器 fps 与声明 fps 不符；头声明时长与可解码内容不符（录制中断）；旋转元数据；隔行扫描流 |
 | video_black | 开头/结尾黑屏——镜头盖没摘、相机没启动（每个文件只解码首尾少量帧） |
-| video_content | **深度扫描，默认关闭**：全解码每个视频，抓冻结帧（双门限：近似重复段 + ≥25% 位级相同）、中段黑屏、镜头遮挡、过曝、持续模糊（相对数据集 baseline 的 Laplacian，排除运动帧）。profile 里写 `video_content: {enabled: true}` 开启 |
+| video_content | **深度扫描，默认关闭**：全解码每个视频，抓冻结帧（双门限：近似重复段 + ≥25% 位级相同）、中段黑屏、镜头遮挡、过曝、持续模糊（相对数据集 baseline 的 Laplacian，排除运动帧）。profile 里写 `video_content: {enabled: true}` 开启。加上 `flicker_enabled: true`，检查整帧周期性明暗变化 |
 | video_sync | 同一 episode 内多相机 from/to 时间戳漂移（v3.0 元数据级；无硬件同步的相机组） |
 | zero_variance | 永不变化的维度（std < eps）：归一化会除零 |
 | schema_consistency | 跨 episode 的列集/dtype 漂移 |

@@ -26,14 +26,22 @@ def diagnose(path: Path, reference: str, tolerance_ms: float) -> dict:
             if event in points:
                 raise ValueError(f"duplicate event {event} for {name}")
             points[event] = t
+    return compare_events(streams, reference, tolerance_ms)
+
+
+def compare_events(
+    streams: dict[str, dict[str, float]], reference: str, tolerance_ms: float
+) -> dict:
     if reference not in streams or len(streams) < 2:
         raise ValueError("need a named reference stream and at least one other stream")
-    ref = streams.pop(reference)
+    ref = streams[reference]
     ordered = sorted(ref, key=ref.__getitem__)
     if len(set(ref.values())) != len(ref):
         raise ValueError("reference events must have distinct timestamps")
     results = []
     for name, points in streams.items():
+        if name == reference:
+            continue
         common = [key for key in ordered if key in points]
         missing = sorted(ref.keys() - points.keys())
         extra = sorted(points.keys() - ref.keys())

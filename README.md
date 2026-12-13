@@ -22,6 +22,19 @@ Declarative recipes (YAML) in git; every dataset is reproducible and auditable.
 
 *tailor-made datasets for your training.*
 
+## Field review
+
+Check batch coverage and long holds, review linked camera streams with state and action traces, then export decisions from the browser. Combine the saved marks with acceptance findings in an Excel queue.
+
+```bash
+tailor coverage ./source --labels examples/labels.csv --quotas examples/quotas.json
+tailor idle ./source --json > idle.json
+tailor view ./source --episode 0 --html player.html --report idle.json
+tailor rework ./source --marks review-0.json --output review.xlsx
+```
+
+Use `tailor alignment` with documented sensor channels, LED locations and event windows. Holds are review candidates. These commands never trim trajectories. [Field workflow reference](docs/cli.md#field-workflows)
+
 ## Try the development checkout
 
 ```bash

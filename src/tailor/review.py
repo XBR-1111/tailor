@@ -8,21 +8,26 @@ from typing import Any
 from tailor.model import CheckResult, Status
 
 
+def video_findings(details: dict) -> list[dict]:
+    items: list[dict[str, Any]] = list(details.get("issues", []))
+    for hit in details.get("flicker", []):
+        items.append(
+            {
+                **hit,
+                "kind": "flicker",
+                "message": f"Suspected flicker · {hit['frequency_hz']} Hz",
+            }
+        )
+    return items
+
+
 def review_html(root: Path, results: list[CheckResult], label: str) -> str:
     rows = []
     for result in results:
         if result.status not in (Status.WARN, Status.FAIL):
             continue
         details = result.details
-        items: list[dict[str, Any]] = list(details.get("issues", []))
-        for hit in details.get("flicker", []):
-            items.append(
-                {
-                    **hit,
-                    "kind": "flicker",
-                    "message": f"Suspected flicker · {hit['frequency_hz']} Hz",
-                }
-            )
+        items = video_findings(details)
         if not items:
             items = [{"episode": idx} for idx in details.get("episodes", [])] or [{}]
         for item in items:

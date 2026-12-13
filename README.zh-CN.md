@@ -22,6 +22,19 @@ tailor 是面向机器人学习数据集（LeRobot **v2.0 / v2.1 / v3.0**）的�
 
 *tailor-made datasets for your training.*（为你的训练量身裁衣）
 
+## 采集现场复核
+
+先查看整批任务覆盖和长时间静止片段，再打开单条轨迹，联动查看多路视频、状态和动作。标记保留、待复核或建议重采，导出 JSON 后可和验收结果一起生成 Excel 清单。
+
+```bash
+tailor coverage ./source --labels examples/labels.csv --quotas examples/quotas.json
+tailor idle ./source --json > idle.json
+tailor view ./source --episode 0 --html player.html --report idle.json
+tailor rework ./source --marks review-0.json --output review.xlsx
+```
+
+对齐检测用 `tailor alignment`。请按实测的传感器通道、LED 位置和事件时间窗调整配置。静止不等于无效，工具不会自动裁剪或重采。[配置与使用说明](docs/cli.md#field-workflows)
+
 ## 在当前源码分支试用新功能
 
 ```bash

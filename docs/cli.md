@@ -353,3 +353,81 @@ tailor datasheet PATH [-o FILE] [-p PROFILE]
 Emits a delivery document — overview (scale, footage hours), feature table,
 acceptance verdicts, ledger lineage — from one run of the check suite. Default
 stdout; `-o` writes a file. Feed it to a dataset card or a handoff ticket.
+
+## Field workflows
+
+These local LeRobot v2/v3 commands leave the dataset unchanged. Use new output
+paths outside the dataset. Invalid inputs exit 2. JSON reports and HTML may
+contain private paths, readings or annotations.
+
+### idle
+
+```bash
+tailor idle ./source --min-seconds 1 --epsilon 0 --signal both --json > idle.json
+```
+
+Each interval between adjacent rows counts as stationary when the absolute
+change of **every** selected component is at most epsilon in its native units.
+Choose a numeric column or `both` (state and action). Duration runs from the
+first to the last sample, excluding an extrapolated final frame. Head, middle,
+tail and whole-episode runs must meet the minimum duration. Missing columns,
+invalid numbers, broken frame order and timestamp gaps over 1.5 nominal frame
+periods make the episode unassessed (exit 3). Inspect intentional waits and
+grasp holds manually. A constant velocity command can still move a robot.
+
+### coverage
+
+```bash
+tailor coverage ./source --labels examples/labels.csv --quotas examples/quotas.json --json
+```
+
+Reads metadata only. Optional UTF-8 CSV uses one row per unique episode_index,
+one column per label. The reserved task field uses declared tasks or task IDs.
+Blank labels count as missing. Share divides by all episodes. Multi-task
+episodes contribute once to each distinct task. JSON quotas map fields to
+category counts. The plan lists positive deficits independently, including
+unseen categories. One new episode may satisfy several deficits. Counts
+include rejected episodes unless you supply a filtered dataset.
+
+### alignment
+
+```bash
+tailor alignment ./source --episode 0 --config examples/alignment.json --tolerance-ms 20 --json > events.json
+```
+
+Adapt the example to real calibration signals. The example assumes two trigger
+pulses and the same LED pulses in a camera. A signal uses a numeric column
+(zero-based vector index, default 0) or camera with a pixel ROI [x,y,width,height].
+The threshold is in column units or 8-bit grayscale mean. Edge defaults to
+rising (below to at least threshold), or use falling. For a gripper, choose
+the documented channel, direction and a matching independent event. Camera
+times are file presentation times relative to the declared episode segment.
+Column times use timestamp or an explicit time_column in the same episode
+seconds. No clock conversion or physical synchronization is assumed.
+
+Named disjoint [start,end) windows in seconds each require one crossing per
+signal. The first sample after each crossing supplies the event time. Crossings
+over gaps above 1.5 nominal periods are ignored. Positive offset means later
+than reference. See sync for drift and quantiles. Exits 1 on measured failure,
+3 on incomplete evidence (including ambiguous events or fewer than two matches),
+0 otherwise. Omit episode to process each episode independently. Select tolerance
+for your task and sampling precision. Use sync for externally matched CSV events.
+
+### view and rework
+
+```bash
+tailor view ./source --episode 0 --html player.html --report events.json
+tailor rework ./source --marks review-0.json --output review.xlsx -p examples/video-review.yaml
+```
+
+View defaults to the first episode and a new tailor-ID.html in the current
+directory. Open locally in a browser supporting the source video codec.
+Curves are embedded, MP4s remain local. Arrow keys step, space toggles playback.
+Each camera seeks to its segment start plus frame index divided by FPS.
+Browser seeks are approximate. Supply one optional check, alignment or idle
+JSON report for jump buttons. For relative check paths run from the same directory.
+Save marks before closing the page. Rework accepts one exported marks file,
+reruns checks, and writes an optional Excel queue with source, version, profile
+hash and skipped checks. Manual decisions and automatic findings stay separate.
+The fingerprint uses metadata and file sizes, not a full content checksum.
+Export success is independent of acceptance. Use check for the acceptance exit code.

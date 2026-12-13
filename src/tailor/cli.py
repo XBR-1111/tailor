@@ -2,8 +2,8 @@
 
 import json
 import sys
-from collections.abc import Callable
-from contextlib import nullcontext, redirect_stdout
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from functools import partial
 from pathlib import Path
 from typing import Any, Never
@@ -632,6 +632,124 @@ def inspect(
         typer.echo(f"inspect: {exc}", err=True)
         raise typer.Exit(2) from exc
     typer.echo(f"Episode {episode}: {html}")
+
+
+@app.command()
+def idle(
+    path: Path,
+    min_seconds: float = Option(1.0, "--min-seconds"),
+    epsilon: float = Option(0.0, "--epsilon"),
+    signal: str = Option("both", "--signal"),
+    json_output: bool = Option(False, "--json"),
+) -> None:
+    """Locate sustained stationary intervals without trimming any frames."""
+    from tailor.field import idle_report
+
+    with _field_errors():
+        report = idle_report(_dataset(path), min_seconds, epsilon, signal)
+        _show(report, json_output)
+        if report["unassessed"] or not report["observed_s"]:
+            raise typer.Exit(3)
+
+
+@app.command()
+def coverage(
+    path: Path,
+    labels: Path | None = Option(None, "--labels"),
+    quotas: Path | None = Option(None, "--quotas"),
+    json_output: bool = Option(False, "--json"),
+) -> None:
+    """Count tasks and labels against per-category episode targets."""
+    from tailor.field import coverage_report
+
+    with _field_errors():
+        report = coverage_report(_dataset(path, metadata_only=True), labels, quotas)
+        _show(report, json_output)
+
+
+@app.command()
+def alignment(
+    path: Path,
+    config: Path = Option(..., "--config"),
+    tolerance_ms: float = Option(..., "--tolerance-ms"),
+    episode: int | None = Option(None, "--episode", min=0),
+    json_output: bool = Option(False, "--json"),
+) -> None:
+    """Measure camera and sensor threshold events in specified time windows."""
+    from tailor.alignment import alignment_report
+
+    with _field_errors():
+        report = alignment_report(_selected(path, episode), config, tolerance_ms)
+        _show(report, json_output)
+        states = {row["status"] for row in report["episodes"]}
+        raise typer.Exit(1 if "FAIL" in states else 0 if states == {"PASS"} else 3)
+
+
+@app.command()
+def view(
+    path: Path,
+    episode: int | None = Option(None, "--episode", min=0),
+    html: Path | None = Option(None, "--html"),
+    report: Path | None = Option(None, "--report"),
+) -> None:
+    """Create linked local playback for one episode (first by default)."""
+    from tailor.viewer import viewer
+
+    with _field_errors():
+        snap = _selected(path, episode, first=True)
+        if episode is None:
+            episode = (snap.episodes or [])[0]["episode_index"]
+        target = html or Path(f"tailor-{episode}.html")
+        _write_html(path, target, lambda: viewer(snap, int(episode), report))
+        typer.echo(str(target.resolve()))
+
+
+@app.command()
+def rework(
+    path: Path,
+    output: Path | None = Option(None, "--output", "-o"),
+    profile: Path | None = Option(None, "--profile", "-p"),
+    marks: Path | None = Option(None, "--marks"),
+    json_output: bool = Option(False, "--json"),
+) -> None:
+    """Export check findings and manual marks for repair or recapture review."""
+    from tailor.rework import rework_report, save_queue
+
+    with _field_errors():
+        report = rework_report(_dataset(path), _profile(profile), marks)
+        if output:
+            save_queue(path, output, report)
+        if json_output or not output:
+            _show(report, json_output)
+        else:
+            typer.echo(f"{len(report['rows'])} findings · {output}")
+
+
+def _selected(path: Path, episode: int | None, *, first: bool = False) -> DatasetSnapshot:
+    snap = load_snapshot(
+        path,
+        episode_ids={episode} if episode is not None else None,
+        max_episodes=1 if episode is None and first else None,
+    )
+    if not snap.readable or not snap.episodes:
+        raise ValueError("unreadable or empty dataset")
+    return snap
+
+
+def _show(report: dict, as_json: bool) -> None:
+    if as_json:
+        _json(report)
+    else:
+        console.print_json(data=report)
+
+
+@contextmanager
+def _field_errors() -> Iterator[None]:
+    try:
+        yield
+    except (ValueError, OSError, KeyError, TypeError, IndexError, OverflowError) as exc:
+        typer.echo(f"invalid input: {exc}", err=True)
+        raise typer.Exit(2) from exc
 
 
 if __name__ == "__main__":

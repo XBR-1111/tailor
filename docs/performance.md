@@ -119,3 +119,32 @@ float32 vectors of length seven in the declared `observation.velocity` column.
 Both revisions found the injected NaN and infinity in episode 3. After one
 warmup, median time over five calls fell from 216.5 to 16.7 ms (13.0×).
 This measurement excludes file loading and other checks.
+
+## Sparse previews and event alignment versus `5653498`
+
+On the same arm64 Mac with Python 3.12.12, each value is a median over three
+runs with the same local files, dependencies and configuration on both sides.
+The two preview cases timed a fresh CLI process including HTML generation.
+All six generated HTML files matched their baseline counterparts byte for byte.
+
+| Workload | Before (s) | After (s) | Speedup |
+| --- | ---: | ---: | ---: |
+| inspect, 300 s synthetic episode, seven samples | 7.475 | 0.561 | 13.32× |
+| inspect, Unitree H1 relinked episode 37, seven samples | 1.899 | 1.621 | 1.17× |
+| alignment_report, 30,000 event windows, two numeric channels | 1.792 | 0.046 | 38.94× |
+
+The long v2.1 fixture had one 9,000-row Parquet group, timestamps
+`frame_index / 30` and one 1280×720, 30 FPS H.264 camera. Its FFmpeg input
+was `testsrc2=duration=300:size=1280x720:rate=30` with
+`-c:v libx264 -preset ultrafast -g 60 -crf 26`. Run
+`tailor inspect PATH --episode 0 --html NEW_FILE.html` with a new output name
+each time. Keyframe spacing, clip length and the number of samples affect
+the benefit. This changes contact-sheet generation only, not full video checks.
+
+The alignment stress test timed the Python function including JSON configuration
+parsing with an already loaded 120,000-row episode. At 200 Hz, channel A was
+high at frame indices congruent to 1 modulo 4, B at 2 modulo 4. Use threshold
+0.5, rising edges, A as reference, 10 ms tolerance and consecutive 20 ms windows
+starting at zero. Both runs matched all 30,000 events and their report hashes
+agreed. This measures event search and reporting on synthetic data. It excludes
+interpreter startup, dataset loading, video decoding and final serialization.

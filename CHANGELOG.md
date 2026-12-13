@@ -7,6 +7,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `alignment` matches threshold events from video regions and sensor columns.
+- `idle` locates sustained holds and `coverage` compares labels with quotas.
+- `view` links local camera playback with frame data. `rework` exports check
+  findings and optional human review marks as JSON or Excel.
 - `check` and `batch` accept `--episodes` for targeted review and `--cache-dir`
   for optional video measurement reuse across runs and threshold changes.
 - `inspect` builds offline multi-camera contact sheets with recorded frame values.
@@ -20,6 +24,9 @@ All notable changes to this project are documented here. The format follows
 - Repeatable local benchmarks with `scripts/bench.py --dataset PATH`.
 
 ### Changed
+- `inspect` seeks across sparse sample gaps and reads small Parquet groups
+  directly. `alignment` locates event windows on sorted timestamps.
+- `batch` reuses workers and retains individual deadlines for timed checks.
 - Sampled v3 checks filter Parquet rows before pandas conversion and seek
   to requested video intervals on regular timelines.
 - Metadata commands and simple filter previews avoid reading frame tables.

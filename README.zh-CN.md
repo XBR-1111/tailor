@@ -24,6 +24,8 @@ tailor 是面向机器人学习数据集（LeRobot **v2.0 / v2.1 / v3.0**）的�
 
 ## 采集现场复核
 
+当前开发分支提供 17 个命令和 26 项验收检查。在本分支执行 `uv sync --locked` 后，用 `uv run tailor` 运行下方示例。参见[本机性能实测](docs/performance.md)。
+
 先查看整批任务覆盖和长时间静止片段，再打开单条轨迹，联动查看多路视频、状态和动作。标记保留、待复核或建议重采，导出 JSON 后可和验收结果一起生成 Excel 清单。
 
 ```bash
@@ -258,9 +260,9 @@ tailor check /data/dataset --profile my_requirements.yaml
 | schema_consistency | 跨 episode 的列集/dtype 漂移 |
 | index_column | 核对全局帧编号及 v3 每条轨迹的起止行号 |
 | frame_continuity | 丢帧（行数 vs 声明长度、frame_index 有洞） |
-| training_readiness | episode 短于你的 policy chunk_size/horizon（配置后启用） |
+| training_readiness | 配置后，帧数小于或等于 `chunk_size` 的 episode 验收失败 |
 | portability | symlink（传输即断）、data/ 里的杂散文件、意外的顶层条目 |
-| duplicate_episodes | 跨 episode 的逐字节相同 state/action 轨迹 |
+| duplicate_episodes | 转为 float64 后跨 episode 完全相同的 state/action 轨迹 |
 | splits | 声明的各 split episode 区间重叠（train/eval 泄漏） |
 
 已在真实分发数据集上跨全部三种受支持格式验证——v3.0（921 MB 的

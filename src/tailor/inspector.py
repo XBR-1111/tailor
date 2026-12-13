@@ -24,7 +24,9 @@ def _jpeg(frame: av.VideoFrame) -> str:
     return base64.b64encode(bytes(codec.encode(thumbnail)[0])).decode("ascii")
 
 
-def _sample(path: Path, start: float, end: float, offsets: list[float], fps: float) -> dict:
+def _sample(
+    path: Path, start: float, end: float, offsets: list[float], fps: float, *, sparse: bool = True
+) -> dict:
     """Use actual frame PTS. Never substitute a previous episode's final frame."""
     images: dict[int, tuple[float, str]] = {}
     with av.open(str(path)) as container:
@@ -32,26 +34,34 @@ def _sample(path: Path, start: float, end: float, offsets: list[float], fps: flo
             return images
         stream = container.streams.video[0]
         origin = float((stream.start_time or 0) * (stream.time_base or 0))
-        if start:
-            container.seek(int((origin + start) * 1_000_000))
-        i = 0
-        for frame in container.decode(stream):
-            if frame.time is None:
-                continue
-            t = frame.time - origin
-            if t < start - 1e-6:
-                continue
-            if t >= end - 1e-6:
+        tolerance = 0.5 / fps + 1e-6
+        frames = container.decode(stream)
+        pending = None
+        for i, offset in enumerate(offsets):
+            earliest = max(start - 1e-6, start + offset - tolerance)
+            if earliest >= end - 1e-6:
                 break
-            while i < len(offsets) and t - start - offsets[i] > 0.5 / fps + 1e-6:
-                i += 1
-            if i == len(offsets):
+            # Seek backwards to a keyframe for sparse samples. Nearby targets
+            # share one decoder, retaining a late frame for the next target.
+            if (not i and start) or (sparse and i and offset - offsets[i - 1] > max(2, 2 / fps)):
+                try:
+                    container.seek(int((origin + max(start, earliest)) * 1_000_000))
+                except (OSError, av.error.FFmpegError):
+                    if not i:
+                        raise
+                    return _sample(path, start, end, offsets, fps, sparse=False)
+                frames = container.decode(stream)
+                pending = None
+            if pending is None or pending.time - origin < earliest:
+                pending = next(
+                    (f for f in frames if f.time is not None and f.time - origin >= earliest), None
+                )
+            if pending is None or pending.time - origin >= end - 1e-6:
                 break
-            if abs(t - start - offsets[i]) <= 0.5 / fps + 1e-6:
-                images[i] = (t, _jpeg(frame))
-                i += 1
-                if i == len(offsets):
-                    break
+            t = pending.time - origin
+            if abs(t - start - offset) <= tolerance:
+                images[i] = (t, _jpeg(pending))
+                pending = None
     return images
 
 
@@ -60,18 +70,28 @@ def _rows(root: Path, ep: dict, v3: bool, indices: list[int]) -> dict:
     path = _v3_episode_shard(root, ep) if v3 else _episode_parquet_path(root, idx)
     if not path or not path.is_file():
         return {}
-    columns = pq.read_schema(path).names
-    if "frame_index" not in columns or (v3 and "episode_index" not in columns):
-        return {}
-    fields = [
-        c for c in ("frame_index", "timestamp", "observation.state", "action") if c in columns
-    ]
+    result: dict[int, list[dict]] = {}
+    with pq.ParquetFile(path) as parquet:
+        names = parquet.schema_arrow.names
+        if "frame_index" not in names or (v3 and "episode_index" not in names):
+            return {}
+        fields = [
+            c for c in ("frame_index", "timestamp", "observation.state", "action") if c in names
+        ]
+        # Avoid loading the dataset engine (and pandas) for small single-group files.
+        # Keep predicate pushdown for large or partitioned shards.
+        if parquet.num_row_groups == 1 and parquet.metadata.num_rows <= 65536:
+            columns = [*fields, "episode_index"] if v3 else fields
+            table = parquet.read(columns=columns)
+            wanted = set(indices)
+            for i, frame in enumerate(table["frame_index"].to_pylist()):
+                if frame in wanted and (not v3 or table["episode_index"][i].as_py() == idx):
+                    result.setdefault(frame, []).append({k: table[k][i].as_py() for k in fields})
+            return result
     filters = [("frame_index", "in", indices)]
     if v3:
         filters.append(("episode_index", "=", idx))
-    rows = pq.read_table(path, columns=fields, filters=filters).to_pylist()
-    result: dict[int, list[dict]] = {}
-    for row in rows:
+    for row in pq.read_table(path, columns=fields, filters=filters).to_pylist():
         result.setdefault(row["frame_index"], []).append(row)
     return result
 

@@ -10,25 +10,15 @@ from tailor.ledger import dataset_fingerprint
 from tailor.model import DatasetSnapshot, Status
 from tailor.review import video_findings
 
-COLUMNS = (
-    "episode",
-    "level",
-    "check",
-    "kind",
-    "camera",
-    "start_s",
-    "end_s",
-    "video",
-    "message",
-    "recommendation",
-    "decision",
-    "notes",
-)
+# Keep editable review fields after the measured evidence.
+EVIDENCE = ("episode", "level", "check", "kind", "camera", "start_s", "end_s", "video", "message")
+COLUMNS = (*EVIDENCE, "recommendation", "decision", "notes")
 
 
 def rework_report(snap: DatasetSnapshot, profile: dict | None, marks: Path | None) -> dict:
     fingerprint = dataset_fingerprint(snap.root)
     rows = []
+    episodes = snap.episodes or []
     checks = run_all(snap, profile)
     for check in checks:
         if check.status not in (Status.FAIL, Status.WARN):
@@ -40,14 +30,14 @@ def rework_report(snap: DatasetSnapshot, profile: dict | None, marks: Path | Non
         ):
             items.extend(
                 {"episode": ep["episode_index"], "kind": "missing_data"}
-                for ep in snap.episodes or []
+                for ep in episodes
                 if ep["episode_index"] not in snap.frames
             )
         if check.name == "video_files" and check.status == Status.FAIL:
             for key in _video_keys(snap.info or {}):
                 if Path(key).name != key or key in ("", ".", ".."):
                     continue
-                for ep in snap.episodes or ():
+                for ep in episodes:
                     path = _episode_video(snap, key, ep)
                     if path is not None and not path.is_file():
                         items.append(
@@ -59,25 +49,15 @@ def rework_report(snap: DatasetSnapshot, profile: dict | None, marks: Path | Non
                             }
                         )
         for hit in d.get("outside_video", []):
-            items.append(
-                {
-                    "episode": hit["episode"],
-                    "camera": hit["camera"],
-                    "video": hit["video"],
-                    "kind": "outside_video",
-                    "message": json.dumps(hit),
-                }
-            )
+            location = {k: hit[k] for k in ("episode", "camera", "video")}
+            items.append(dict(location, kind="outside_video", message=json.dumps(hit)))
         if not items:
             items = [{"episode": i} for i in d.get("episodes", [])] or [{}]
+        candidate = episodes[-1]["episode_index"] if d.get("suggestion") and episodes else None
         for item in items:
             kind = item.get("kind", check.name)
             advice = "review"
-            if (
-                kind == "outside_video"
-                and d.get("suggestion")
-                and item["episode"] == (snap.episodes or [])[-1]["episode_index"]
-            ):
+            if kind == "outside_video" and item["episode"] == candidate:
                 advice = "preview relink"
             elif kind in ("empty", "undecodable", "missing_video", "missing_data"):
                 advice = "recover original or recapture"
@@ -99,7 +79,7 @@ def rework_report(snap: DatasetSnapshot, profile: dict | None, marks: Path | Non
         data = json.loads(marks.read_text())
         if data["fingerprint"] != fingerprint or not isinstance(data["marks"], list):
             raise ValueError("review belongs to a different dataset or is invalid")
-        lengths = {ep["episode_index"]: ep["length"] for ep in snap.episodes or []}
+        lengths = {ep["episode_index"]: ep["length"] for ep in episodes}
         for mark in data["marks"]:
             idx, frame, decision = mark["episode"], mark["frame"], mark["decision"]
             if (

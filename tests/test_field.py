@@ -190,3 +190,31 @@ def test_linked_reports_and_incomplete_alignment(tmp_path):
     assert "whole" in page.read_text()
     save(report, {"dataset": "wrong"})
     invoke("view", root, "--report", report, "--html", tmp_path / "wrong.html", code=2)
+
+
+def test_alignment_half_open_windows(tmp_path):
+    from tailor.alignment import alignment_report
+
+    df = pd.DataFrame(
+        {
+            "frame_index": range(6),
+            "timestamp": np.arange(6) / 2,
+            "a": [0, 1, 0, 1, 0, 1],
+            "b": [0, 1, 0, 1, 0, 1],
+        }
+    )
+    snap = DatasetSnapshot(
+        tmp_path, {"fps": 2}, [{"episode_index": 0, "length": 6}], frames={0: df}
+    )
+    signals = {key: {"column": key, "threshold": 0.5} for key in "ab"}
+    config = save(
+        tmp_path / "events.json",
+        {
+            "reference": "a",
+            "signals": signals,
+            "windows": {"last": [2.5, 3], "first": [0.5, 1.5], "middle": [1.5, 2.5]},
+        },
+    )
+    row = alignment_report(snap, config, 0)["episodes"][0]
+    assert row["status"] == "PASS"
+    assert row["events_s"]["b"] == {"first": 0.5, "middle": 1.5, "last": 2.5}

@@ -34,8 +34,10 @@ def _abort(message: str) -> Never:
     raise typer.Exit(2)
 
 
-def _dataset(path: Path, *, metadata_only: bool = False) -> DatasetSnapshot:
-    snap = load_snapshot(path, metadata_only=metadata_only)
+def _dataset(path: Path, *, nonempty: bool = False, **selection: Any) -> DatasetSnapshot:
+    snap = load_snapshot(path, **selection)
+    if nonempty and (not snap.readable or not snap.episodes):
+        raise ValueError("unreadable or empty dataset")
     if not snap.readable:
         _abort("dataset unreadable")
     return snap
@@ -50,8 +52,11 @@ def _profile(path: Path | None, fail: Callable[[str], Never] = _abort) -> dict |
         fail(f"invalid profile: {exc}")
 
 
-def _json(value: Any) -> None:
-    typer.echo(json.dumps(value, indent=2, ensure_ascii=False))
+def _json(value: Any, plain: bool = True) -> None:
+    if plain:
+        typer.echo(json.dumps(value, indent=2, ensure_ascii=False))
+    else:
+        console.print_json(data=value)
 
 
 def _findings(rows: list[dict], prefix: str = "") -> None:
@@ -647,7 +652,7 @@ def idle(
 
     with _field_errors():
         report = idle_report(_dataset(path), min_seconds, epsilon, signal)
-        _show(report, json_output)
+        _json(report, json_output)
         if report["unassessed"] or not report["observed_s"]:
             raise typer.Exit(3)
 
@@ -664,7 +669,7 @@ def coverage(
 
     with _field_errors():
         report = coverage_report(_dataset(path, metadata_only=True), labels, quotas)
-        _show(report, json_output)
+        _json(report, json_output)
 
 
 @app.command()
@@ -679,8 +684,11 @@ def alignment(
     from tailor.alignment import alignment_report
 
     with _field_errors():
-        report = alignment_report(_selected(path, episode), config, tolerance_ms)
-        _show(report, json_output)
+        ids = None if episode is None else {episode}
+        report = alignment_report(
+            _dataset(path, nonempty=True, episode_ids=ids), config, tolerance_ms
+        )
+        _json(report, json_output)
         states = {row["status"] for row in report["episodes"]}
         raise typer.Exit(1 if "FAIL" in states else 0 if states == {"PASS"} else 3)
 
@@ -696,7 +704,8 @@ def view(
     from tailor.viewer import viewer
 
     with _field_errors():
-        snap = _selected(path, episode, first=True)
+        selection = {"max_episodes": 1} if episode is None else {"episode_ids": {episode}}
+        snap = _dataset(path, nonempty=True, **selection)
         if episode is None:
             episode = (snap.episodes or [])[0]["episode_index"]
         target = html or Path(f"tailor-{episode}.html")
@@ -720,27 +729,9 @@ def rework(
         if output:
             save_queue(path, output, report)
         if json_output or not output:
-            _show(report, json_output)
+            _json(report, json_output)
         else:
             typer.echo(f"{len(report['rows'])} findings · {output}")
-
-
-def _selected(path: Path, episode: int | None, *, first: bool = False) -> DatasetSnapshot:
-    snap = load_snapshot(
-        path,
-        episode_ids={episode} if episode is not None else None,
-        max_episodes=1 if episode is None and first else None,
-    )
-    if not snap.readable or not snap.episodes:
-        raise ValueError("unreadable or empty dataset")
-    return snap
-
-
-def _show(report: dict, as_json: bool) -> None:
-    if as_json:
-        _json(report)
-    else:
-        console.print_json(data=report)
 
 
 @contextmanager

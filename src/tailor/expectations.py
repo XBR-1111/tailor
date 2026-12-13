@@ -487,10 +487,7 @@ def check_stats_recompute(snap: DatasetSnapshot, cfg: dict | None = None) -> Che
             if drift > mean_tol:
                 drift_report.append((col, stat_name, round(drift, 4)))
     if drift_report:
-        # A sampled run (e.g. --max-episodes 20 of 400k) recomputes stats over
-        # a subset; drift against full-dataset stats.json is then expected and
-        # unattributable. Severity tracks coverage instead of a blanket WARN,
-        # which would defang full-run checks. Unknown total keeps FAIL teeth.
+        # Partial samples can drift from global statistics. Unknown totals stay strict.
         total = (snap.info or {}).get("total_frames") or 0
         sampled = sum(len(df) for df in snap.frames.values())
         coverage = sampled / total if total else 1.0
@@ -1221,34 +1218,23 @@ def _content_problems(measures: dict, cfg: dict, *, spans: list[dict] | None = N
     mean = np.asarray(measures["mean"], dtype=float)
     ident = np.asarray(measures["ident"], dtype=bool)
     exact = np.asarray(measures["exact"], dtype=bool)
-    # frozen: repeated frames, and a stalled camera's encoder emits mostly
-    # bit-exact repeats — a quarter exact separates stall from a still scene.
-    # Position carries the semantics: prefix/suffix stalls are usually
-    # collection-side (post-reset hold, post-success tail; a real DexJoCo
-    # case keeps ~2 s after success on every episode) and nearly lossless to
-    # trim, a mid-episode stall is a content fault or a stopped robot.
+    # Require a quarter of near-identical frames to repeat exactly. Edge holds
+    # may be intentional. Use the nearest edge, preferring prefix on ties.
     edge = float(cfg["frozen_edge_s"])
     for a, b in _true_runs(t, ident, float(cfg["frozen_min_s"])):
-        m = (t >= a) & (t < b)
-        if m.any() and float(exact[m].mean()) >= 0.25:
-            d_start, d_end = a, dur - b
-            pos = (
-                "prefix"
-                if d_start <= edge and d_start <= d_end
-                else ("suffix" if d_end <= edge else "mid")
-            )
-            record(
-                f"frozen[{pos}]",
-                a,
-                b,
-                f"frozen[{pos}] {b - a:.1f}s from {a:.1f}s (repeated frames)",
-            )
+        left, right = t.searchsorted([a, b])
+        if right > left and exact[left:right].mean() >= 0.25:
+            pos = "prefix" if a <= dur - b else "suffix"
+            if min(a, dur - b) > edge:
+                pos = "mid"
+            kind = f"frozen[{pos}]"
+            record(kind, a, b, f"{kind} {b - a:.1f}s from {a:.1f}s (repeated frames)")
     # Gradual dimming often indicates wrist-camera occlusion. Require a lit onset.
     onset = float(cfg["black_onset"])
     for a, b in _true_runs(t, dark, 0.5):
         if not (a > 0.5 and b < dur - 0.5):
             continue
-        pre = mean[(t >= a - 0.5) & (t < a)]
+        pre = mean[t.searchsorted(a - 0.5) : t.searchsorted(a)]
         if len(pre) and float(np.median(pre)) < onset:
             continue
         record("black", a, b, f"black {b - a:.1f}s from {a:.1f}s (mid-file)")
@@ -1263,17 +1249,11 @@ def _content_problems(measures: dict, cfg: dict, *, spans: list[dict] | None = N
         record("overexposed", a, b, f"overexposed {b - a:.1f}s from {a:.1f}s (washed out)")
     # Sharp edges can survive a flat close-up. Require persistent loss across the segment.
     lap99 = np.asarray(measures.get("lap99") or [], dtype=float)
-    floor = float(cfg["blur_p99"])
-    cover_frac = float(cfg["blur_cover"])
     if len(lap99):
-        soft_frac = float((lap99 < floor).mean())
-        if soft_frac >= cover_frac:
-            record(
-                "blur",
-                0.0,
-                dur,
-                f"no sharp edges in {soft_frac:.0%} of frames (defocus / dirty lens)",
-            )
+        soft_frac = float((lap99 < float(cfg["blur_p99"])).mean())
+        if soft_frac >= float(cfg["blur_cover"]):
+            message = f"no sharp edges in {soft_frac:.0%} of frames (defocus / dirty lens)"
+            record("blur", 0.0, dur, message)
     return problems
 
 
@@ -1660,37 +1640,27 @@ def check_portability(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRe
         return _skip("portability", "metadata-only run; dataset tree not scanned")
     if not snap.root.is_dir():
         return _skip("portability", "dataset root unreadable")
-    problems = []
+    problems = [
+        f"symlink: {p.relative_to(snap.root)}" for p in snap.root.rglob("*") if p.is_symlink()
+    ]
+    if problems:
+        return _fail(
+            "portability", f"{len(problems)} portability blocker(s)", problems=problems[:10]
+        )
     warnings = []
-    # symlinks break on transfer (absolute targets die on every other machine)
-    for path in snap.root.rglob("*"):
-        if path.is_symlink():
-            problems.append(f"symlink: {path.relative_to(snap.root)}")
-    # .cache is huggingface_hub's local-dir bookkeeping (snapshot_download
-    # side effect), not dataset pollution — every HF-downloaded dataset
-    # would otherwise WARN on it
+    # snapshot_download creates .cache in the local directory.
     allowed_dirs = {"meta", "data", "videos", ".cache"}
-    allowed_files = {
-        "README.md",
-        "LICENSE",
-        "LICENSE.txt",
-        "LICENSE.md",
-        ".gitattributes",
-        ".gitignore",
-    }
+    allowed_files = {"README.md", ".gitattributes", ".gitignore"}
+    allowed_files.update("LICENSE" + ext for ext in ("", ".md", ".txt"))
     for entry in snap.root.iterdir():
         if entry.is_dir() and entry.name not in allowed_dirs:
             warnings.append(f"unexpected top-level dir: {entry.name}")
         elif entry.is_file() and entry.name not in allowed_files:
             warnings.append(f"unexpected top-level file: {entry.name}")
     # stray files inside data/ break nothing but pollute uploads
-    for entry in (snap.root / "data").rglob("*") if (snap.root / "data").is_dir() else []:
-        if entry.is_file() and entry.suffix not in (".parquet",):
+    for entry in (snap.root / "data").rglob("*"):
+        if entry.suffix != ".parquet" and entry.is_file():
             warnings.append(f"stray file in data/: {entry.relative_to(snap.root)}")
-    if problems:
-        return _fail(
-            "portability", f"{len(problems)} portability blocker(s)", problems=problems[:10]
-        )
     if warnings:
         return _warn("portability", f"{len(warnings)} unusual entr(y/ies)", warnings=warnings[:10])
     return _ok("portability")

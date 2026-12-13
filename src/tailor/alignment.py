@@ -69,13 +69,14 @@ def alignment_report(snap: DatasetSnapshot, config: Path, tolerance: float) -> d
         if not last <= start < end or not math.isfinite(end):
             raise ValueError("expected disjoint finite event windows in seconds")
         last = end
+    bounds = np.asarray(list(windows.values()))
     channels = set()
+    channel: tuple[str, object]
     for cfg in signals.values():
         if not isinstance(cfg, dict) or ("column" in cfg) == ("camera" in cfg):
             raise ValueError("specify exactly one column or camera per signal")
-        if cfg.get("edge", "rising") not in ("rising", "falling") or not math.isfinite(
-            cfg["threshold"]
-        ):
+        edge = cfg.get("edge", "rising")
+        if edge not in ("rising", "falling") or not math.isfinite(cfg["threshold"]):
             raise ValueError("invalid threshold or edge")
         allowed = {"edge", "threshold"} | (
             {"camera", "roi"} if "camera" in cfg else {"column", "time_column", "index"}
@@ -88,23 +89,22 @@ def alignment_report(snap: DatasetSnapshot, config: Path, tolerance: float) -> d
             box = cfg["roi"]
             if len(box) != 4 or any(type(n) is not int or n < 0 for n in box) or min(box[2:]) == 0:
                 raise ValueError("ROI must be [x,y,width,height] in pixels")
-        elif type(cfg.get("index", 0)) is not int or cfg.get("index", 0) < 0:
-            raise ValueError("invalid vector index")
-        channel = (
-            cfg.get("camera"),
-            tuple(cfg.get("roi", [])),
-            cfg.get("column"),
-            cfg.get("index", 0),
-        )
+            channel = (cfg["camera"], tuple(box))
+        else:
+            index = cfg.get("index", 0)
+            if type(index) is not int or index < 0:
+                raise ValueError("invalid vector index")
+            channel = (cfg["column"], index)
         if channel in channels:
             raise ValueError("duplicate signal channel")
         channels.add(channel)
     rows = []
+    video = any("camera" in c for c in signals.values())
     for ep in snap.episodes or []:
         idx = ep["episode_index"]
         if snap.sampled_ids is not None and idx not in snap.sampled_ids:
             continue
-        sources = cameras(snap, ep) if any("camera" in c for c in signals.values()) else {}
+        sources = cameras(snap, ep) if video else {}
         events: dict[str, dict[str, float]] = {name: {} for name in signals}
         problems = []
         for name, cfg in signals.items():
@@ -125,32 +125,29 @@ def alignment_report(snap: DatasetSnapshot, config: Path, tolerance: float) -> d
                     if matrix is None or dim >= matrix.shape[1]:
                         raise ValueError("missing numeric channel")
                     v = matrix[:, dim]
-                if not np.isfinite(v).all() or (np.diff(t) <= 0).any():
+                dt = np.diff(t)
+                if not np.isfinite(v).all() or (dt <= 0).any():
                     raise ValueError("invalid values or timestamps")
-                gaps = np.diff(t) > 1.5 / snap.fps
+                gaps = dt > 1.5 / snap.fps
                 if gaps.any():
                     problems.append(f"{name}: timestamp gap")
                 active = v >= cfg["threshold"]
                 if cfg.get("edge") == "falling":
                     active = ~active
                 edges = t[1:][active[1:] & ~active[:-1] & ~gaps]
-                for event, (lo, hi) in windows.items():
-                    hits = edges[(lo <= edges) & (edges < hi)]
-                    if len(hits) == 1:
-                        events[name][event] = float(hits[0])
+                # Monotonic timestamps make [lo, hi) a pair of insertion points.
+                for event, (a, b) in zip(windows, edges.searchsorted(bounds).tolist(), strict=True):
+                    if b - a == 1:
+                        events[name][event] = float(edges[a])
                     else:
-                        problems.append(f"{name}/{event}: {len(hits)} edges")
+                        problems.append(f"{name}/{event}: {b - a} edges")
             except (ValueError, KeyError, TypeError, OSError, av.error.FFmpegError) as exc:
                 problems.append(f"{name}: {exc}")
         report = compare_events(events, ref, tolerance)
         states = {r["status"] for r in report["streams"]}
-        status = (
-            "FAIL"
-            if "FAIL" in states
-            else "INCOMPLETE"
-            if problems or "INCOMPLETE" in states
-            else "PASS"
-        )
+        status = "INCOMPLETE" if problems or "INCOMPLETE" in states else "PASS"
+        if "FAIL" in states:
+            status = "FAIL"
         rows.append(dict(episode=idx, status=status, events_s=events, problems=problems, **report))
     return {
         "dataset": str(snap.root.resolve()),

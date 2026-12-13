@@ -87,9 +87,11 @@ def idle_report(snap: DatasetSnapshot, minimum: float, epsilon: float, signal: s
 
 
 def coverage_report(snap: DatasetSnapshot, labels: Path | None, quotas: Path | None) -> dict:
-    episodes = {e["episode_index"]: e for e in snap.episodes or []}
-    groups: dict[str, dict[int, set[str]]] = {"task": {}}
-    for idx, ep in episodes.items():
+    episodes = {ep["episode_index"] for ep in snap.episodes or ()}
+    groups: dict[str, Counter[str]] = {"task": Counter()}
+    missing_tasks = len(episodes)
+    for ep in snap.episodes or ():
+        idx = ep["episode_index"]
         tasks = ep.get("tasks") or []
         if not isinstance(tasks, list):
             raise ValueError(f"invalid tasks for episode {idx}")
@@ -97,16 +99,15 @@ def coverage_report(snap: DatasetSnapshot, labels: Path | None, quotas: Path | N
         if not values and ep.get("task_index") is not None:
             values.add(str(ep["task_index"]))
         if values:
-            groups["task"][idx] = values
+            groups["task"].update(values)
+            missing_tasks -= 1
     if labels:
         with labels.open(encoding="utf-8-sig", newline="") as f:
             reader = csv.DictReader(f)
             fields = reader.fieldnames or []
             if "episode_index" not in fields or len(fields) != len(set(fields)) or "task" in fields:
                 raise ValueError("need unique label columns with episode_index; task is reserved")
-            for key in fields:
-                if key != "episode_index":
-                    groups[key] = {}
+            groups.update({key: Counter() for key in fields if key != "episode_index"})
             seen: set[int] = set()
             for row in reader:
                 if None in row or None in row.values():
@@ -117,18 +118,19 @@ def coverage_report(snap: DatasetSnapshot, labels: Path | None, quotas: Path | N
                 seen.add(idx)
                 for key, v in row.items():
                     if v.strip():
-                        groups[key][idx] = {v.strip()}
+                        groups[key][v.strip()] += 1
     targets = json.loads(quotas.read_text()) if quotas else {}
     if not isinstance(targets, dict) or targets.keys() - groups.keys():
         raise ValueError("expected quotas for known label columns")
+    missing = {k: len(episodes) - v.total() for k, v in groups.items()}
+    missing["task"] = missing_tasks
     rows = []
-    for key, assignments in groups.items():
+    for key, counts in groups.items():
         target = targets.get(key, {})
         if not isinstance(target, dict) or any(
             type(n) is not int or n < 0 for n in target.values()
         ):
             raise ValueError("quotas must map labels to nonnegative integer counts")
-        counts = Counter(v for values in assignments.values() for v in values)
         for v in sorted(counts.keys() | target.keys()):
             n = counts[v]
             rows.append(
@@ -143,7 +145,7 @@ def coverage_report(snap: DatasetSnapshot, labels: Path | None, quotas: Path | N
             )
     return {
         "episodes": len(episodes),
-        "missing": {k: len(episodes) - len(v) for k, v in groups.items()},
+        "missing": missing,
         "distribution": rows,
         "plan": [r for r in rows if r["needed"]],
     }

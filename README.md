@@ -24,6 +24,8 @@ Declarative recipes (YAML) in git; every dataset is reproducible and auditable.
 
 ## Field review
 
+The development checkout has 17 commands and 26 acceptance checks. Run `uv sync --locked` in this branch, then use `uv run tailor` for the examples below. See [local benchmarks](docs/performance.md).
+
 Check batch coverage and long holds, review linked camera streams with state and action traces, then export decisions from the browser. Combine the saved marks with acceptance findings in an Excel queue.
 
 ```bash
@@ -287,9 +289,9 @@ expected under `--max-episodes`), plus the SKIP-is-not-a-pass trap.
 | schema_consistency | column sets/dtypes drifting across episodes |
 | index_column | global frame offsets and v3 episode windows |
 | frame_continuity | dropped frames (row count vs declared length, frame_index holes) |
-| training_readiness | episodes shorter than your policy's chunk_size/horizon (configure to enable) |
+| training_readiness | episodes with at most `chunk_size` frames (configure to enable) |
 | portability | symlinks (break on transfer), stray files in data/, unexpected top-level entries |
-| duplicate_episodes | byte-identical state/action trajectories across episodes |
+| duplicate_episodes | identical float64 state/action trajectories across episodes |
 | splits | overlapping episode ranges across declared splits (train/eval leakage) |
 
 Validated on real distributed datasets across all three supported formats —

@@ -16,16 +16,18 @@ from tailor.review import video_findings
 def viewer(snap: DatasetSnapshot, episode: int, report: Path | None) -> str:
     ep = next(e for e in snap.episodes or [] if e["episode_index"] == episode)
     df = snap.frames.get(episode)
-    if not snap.fps or df is None or len(df) != ep["length"] or not len(df):
+    fps = snap.fps
+    if not fps or df is None or len(df) != ep["length"] or not len(df):
         raise ValueError("missing frames, invalid length or fps")
     if "frame_index" not in df or not np.array_equal(df.frame_index, np.arange(len(df))):
         raise ValueError("frame index mismatch")
-    tracks = {}
+    tracks: dict[str, list] = {}
     for name in ("timestamp", "observation.state", "action"):
         arr = snap.col_array(episode, name)
         if arr is not None:
-            for i, v in enumerate(arr.T):
-                tracks[f"{name}[{i}]"] = [float(x) if np.isfinite(x) else None for x in v]
+            values = arr.T.astype(object)
+            values[~np.isfinite(arr.T)] = None
+            tracks.update((f"{name}[{i}]", v) for i, v in enumerate(values.tolist()))
     sources = {
         name: [src[0].as_uri(), src[1], src[2]] if src else None
         for name, src in cameras(snap, ep).items()
@@ -41,20 +43,19 @@ def viewer(snap: DatasetSnapshot, episode: int, report: Path | None) -> str:
         for s in idle["spans"]
         if s["episode"] == episode
     ]
+
+    def flag(seconds: float, label: str) -> None:
+        flags.append({"frame": round(seconds * fps), "label": label})
+
     for row in analysis.get("episodes", []):
         if row["episode"] == episode:
             for name, events in row["events_s"].items():
                 for event, t in events.items():
-                    flags.append({"frame": round(t * snap.fps), "label": f"{name} · {event}"})
+                    flag(t, f"{name} · {event}")
     for check in analysis.get("checks", []):
         for hit in video_findings(check["details"]):
             if hit.get("episode") == episode:
-                flags.append(
-                    {
-                        "frame": round(hit.get("start_s", 0) * snap.fps),
-                        "label": hit.get("kind", "video") + " · " + hit["camera"],
-                    }
-                )
+                flag(hit.get("start_s", 0), f"{hit.get('kind', 'video')} · {hit['camera']}")
     data = {
         "name": snap.root.name,
         "episode": episode,

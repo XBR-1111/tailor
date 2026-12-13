@@ -149,3 +149,20 @@ def test_inspect_candidate_never_falls_back_to_previous_frames(tmp_path):
     assert "CANDIDATE" in html and html.count("data:image/jpeg;base64,") == 3
     assert "file-001.mp4" in html
     assert load_snapshot(ds).episodes[-1][FILE] == 0
+
+
+def test_sparse_inspect_matches_sequential_across_shared_shard(tmp_path):
+    from tailor.inspector import _rows, _sample
+
+    root = make_fixture(tmp_path, fmt="v3.0", frames=90)
+    video = next(root.rglob("*.mp4"))
+    offsets = [0, 0.2, 3.6, 6.8, 8.9, 9.1]
+    sparse = _sample(video, 9, 18, offsets, 10)
+    assert list(sparse) == list(range(5))
+    assert sparse == _sample(video, 9, 18, offsets, 10, sparse=False)
+    ep = load_snapshot(root, metadata_only=True).episodes[1]
+    before = _rows(root, ep, True, [0, 36, 89])
+    assert [len(v) for v in before.values()] == [1, 1, 1]
+    file = next((root / "data").rglob("*.parquet"))
+    pq.write_table(pq.read_table(file), file, row_group_size=30)
+    assert _rows(root, ep, True, [0, 36, 89]) == before

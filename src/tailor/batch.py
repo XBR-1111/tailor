@@ -1,55 +1,47 @@
 """Isolate independent checks in bounded child processes."""
 
 import json
-import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stdout
 from io import StringIO
 from pathlib import Path
-from threading import Lock
+from subprocess import DEVNULL, PIPE, Popen
+from threading import Lock, local
 
 
 def batch_check(paths: list[Path], jobs: int, options: list[str]) -> dict:
-    pending = iter(enumerate(paths))
+    state = local()
     lock = Lock()
-    results: list[dict] = [{} for _ in paths]
     args = [sys.executable, "-m", "tailor.batch", *options]
 
-    def worker(_: int) -> None:
-        child = None
-        with ExitStack() as stack:
-            while True:
-                with lock:
-                    item = next(pending, None)
-                if item is None:
-                    return
-                i, path = item
-                try:
-                    if child is None or child.poll() is not None:
-                        stack.close()
-                        child = subprocess.Popen(
-                            args,
-                            stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL,
-                        )
-                        stack.enter_context(child)
-                    assert child.stdin and child.stdout
-                    child.stdin.write((json.dumps(str(path)) + "\n").encode())
-                    child.stdin.flush()
-                    row = json.loads(child.stdout.readline())
-                    if not isinstance(row, dict) or "exit_code" not in row:
-                        raise ValueError("invalid check report")
-                    results[i] = row
-                except (OSError, ValueError) as exc:
-                    if child is not None and child.poll() is None:
-                        child.kill()
-                    child = None
-                    results[i] = {"dataset": str(path), "exit_code": 2, "error": str(exc)}
+    def initialize() -> None:
+        state.child = None
+        with lock:
+            state.stack = workers.enter_context(ExitStack())
 
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        list(pool.map(worker, range(min(jobs, len(paths)))))
+    def check(path: Path) -> dict:
+        child: Popen[bytes] | None = state.child
+        try:
+            if child is None or child.poll() is not None:
+                state.stack.close()
+                child = Popen(args, stdin=PIPE, stdout=PIPE, stderr=DEVNULL)
+                state.child = state.stack.enter_context(child)
+            assert child.stdin and child.stdout
+            child.stdin.write((json.dumps(str(path)) + "\n").encode())
+            child.stdin.flush()
+            row = json.loads(child.stdout.readline())
+            if not isinstance(row, dict) or "exit_code" not in row:
+                raise ValueError("invalid check report")
+            return row
+        except (OSError, ValueError) as exc:
+            if child is not None and child.poll() is None:
+                child.kill()
+            state.child = None
+            return {"dataset": str(path), "exit_code": 2, "error": str(exc)}
+
+    with ExitStack() as workers, ThreadPoolExecutor(jobs, initializer=initialize) as pool:
+        results = list(pool.map(check, paths))
     codes = [row["exit_code"] for row in results]
     return {
         "total": len(paths),

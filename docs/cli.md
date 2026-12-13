@@ -1,6 +1,11 @@
 # CLI reference
 
 ```
+tailor alignment PATH    measure event offsets across sensor and camera signals
+tailor idle PATH         find sustained stationary intervals
+tailor coverage PATH     compare task and label counts with quotas
+tailor view PATH         build a linked local episode player
+tailor rework PATH       export findings and manual decisions
 tailor inspect PATH      compare sampled camera views with episode rows
 tailor relink PATH       verify an unreferenced final video shard
 tailor batch PATH...     check a list of local datasets
@@ -127,7 +132,9 @@ standalone HTML embeds JPEG thumbnails and any available `timestamp`,
 `observation.state` and `action` fields for each sampled frame index. The
 report contains dataset content. Use a new file outside the source tree.
 
-The default is seven samples. Choose 2–60 with `--samples`. Short episodes
+Use `--candidate` to preview proposed relink pointers without changing any files.
+For sparse targets the reader seeks backwards to a nearby keyframe and decodes
+forward. Dense targets share one decode. The default is seven samples. Choose 2–60 with `--samples`. Short episodes
 can have fewer distinct indices. The nominal time is frame index divided
 by the dataset FPS. Each camera uses its own file-local origin. A frame
 outside the declared interval or more than half a frame from the requested
@@ -347,12 +354,12 @@ report (structural, feature, episode, video, stats sections).
 ## datasheet
 
 ```bash
-tailor datasheet PATH [-o FILE] [-p PROFILE]
+tailor datasheet PATH [--output FILE] [--profile PROFILE]
 ```
 
 Emits a delivery document — overview (scale, footage hours), feature table,
 acceptance verdicts, ledger lineage — from one run of the check suite. Default
-stdout; `-o` writes a file. Feed it to a dataset card or a handoff ticket.
+stdout. The short forms are `-o` for output and `-p` for profile. Feed it to a dataset card or a handoff ticket.
 
 ## Field workflows
 
@@ -413,11 +420,10 @@ than reference. See sync for drift and quantiles. Exits 1 on measured failure,
 0 otherwise. Omit episode to process each episode independently. Select tolerance
 for your task and sampling precision. Use sync for externally matched CSV events.
 
-### view and rework
+### view
 
 ```bash
 tailor view ./source --episode 0 --html player.html --report events.json
-tailor rework ./source --marks review-0.json --output review.xlsx -p examples/video-review.yaml
 ```
 
 View defaults to the first episode and a new tailor-ID.html in the current
@@ -426,7 +432,17 @@ Curves are embedded, MP4s remain local. Arrow keys step, space toggles playback.
 Each camera seeks to its segment start plus frame index divided by FPS.
 Browser seeks are approximate. Supply one optional check, alignment or idle
 JSON report for jump buttons. For relative check paths run from the same directory.
-Save marks before closing the page. Rework accepts one exported marks file,
+Save marks before closing the page.
+
+### rework
+
+```bash
+tailor rework ./source --marks review-0.json --output review.xlsx --profile examples/video-review.yaml
+tailor rework ./source --json
+```
+
+The short forms are `-o` for output and `-p` for profile. With `--json` the
+report goes to stdout even when a workbook is requested. Rework accepts one optional marks file,
 reruns checks, and writes an optional Excel queue with source, version, profile
 hash and skipped checks. Manual decisions and automatic findings stay separate.
 The fingerprint uses metadata and file sizes, not a full content checksum.

@@ -1,9 +1,8 @@
 # The 26 acceptance checks
 
-Every check is independent, read-only and cheap by default: the whole suite
-runs in about 3 s on 1.4 GB of real data. Each result is PASS, WARN, FAIL, or
-SKIP (SKIP means "not applicable" — no file to look at, no config to judge
-against — and never counts against the verdict).
+Results are PASS, WARN, FAIL or SKIP. Skips do not change the default verdict.
+Use `--fail-on-skip` to exit 3 on an incomplete run unless a failure or
+`--fail-on-warn` rejection takes priority. See the [CLI reference](cli.md#check).
 
 Tunables for each check live in [configuration.md](configuration.md). Reproduce
 any corruption locally with the fixture generator:
@@ -21,16 +20,16 @@ work in either direction (see configuration.md).
 
 | can WARN and FAIL | only WARN natively |
 | --- | --- |
-| `fps`, `episode_lengths`, `timestamps`, `portability`, `video_content` | `action_quality`, `zero_variance`, `duplicate_episodes`, `video_sync` |
+| `fps`, `episode_lengths`, `timestamps`, `portability`, `stats_recompute`, `video_files`, `video_content` | `action_quality`, `zero_variance`, `duplicate_episodes`, `video_sync` |
 
 All other checks fail closed (FAIL on any finding); promote the WARN-only
 checks to hard rejects with `severity: fail`.
 
 ## Structure and metadata
 
-**`info_json`** — `meta/info.json` exists, parses, and declares the required
-keys (fps, features, shapes). Gate for everything else: most checks SKIP when
-it fails.
+**`info_json`** checks for a readable metadata object and requires feature
+declarations, when present, to map names to objects. Separate checks validate
+FPS and dimensions. The CLI stops on unreadable dataset metadata.
 
 **`codebase_version`** — format version inside v2.0 / v2.1 / v3.0 (pin one
 version per org with `allowed`). Reproduce: `--corrupt bad-version` (v9.9).
@@ -76,7 +75,7 @@ columns declared in `info.json`. Reproduce: `--corrupt nan`
 `spacing_tolerance` of 1/fps. Reproduce: `--corrupt dup-timestamp`
 (episode 0 stamped all-zero).
 
-**`stats_recompute`** — declared `meta/stats.json` mean/std match values
+**`stats_recompute`** — declared state and action mean, std, min and max in `meta/stats.json` match values
 recomputed from the parquet, within `mean_tolerance`. Severity tracks
 coverage: below `coverage_threshold` (default 95%) of `total_frames` sampled,
 drift downgrades to WARN naming the coverage — a subset cannot indict the
@@ -84,7 +83,7 @@ full-dataset stats. Catches stats generated for a different data revision.
 Reproduce: `--corrupt stats-mismatch` (action mean shifted by 0.5).
 
 **`action_quality`** — three trajectory defect classes, all WARN-level by
-default: frozen runs (`frozen_frames` consecutive identical actions), range
+default: frozen runs (`frozen_frames` consecutive unchanged transitions), range
 edge pegging (`clip_run` frames at the declared min/max), sudden jumps beyond
 `jump_sigma` std in more than `jump_ratio` of frames. Reproduce: `--corrupt
 frozen-action` (12 identical actions in episode 1).
@@ -93,8 +92,8 @@ frozen-action` (12 identical actions in episode 1).
 constant column would divide by zero in normalization. Reproduce:
 `--corrupt zero-variance` (state dim 0 pinned at 0.5).
 
-**`schema_consistency`** — column sets and dtypes identical across every
-parquet in the dataset. A schema that drifts between episodes breaks
+**`schema_consistency`** — column names, order and dtypes identical across loaded
+episodes. A schema that drifts between episodes breaks
 training-loop concatenation. Reproduce: `--corrupt schema-drop` (v2: episode 1
 loses `observation.state`).
 
@@ -114,12 +113,12 @@ and timestamps untouched. Offsets accumulate declared lengths, so the verdict
 holds under `--max-episodes`. Reproduce with `--corrupt index-mislabel` or
 `--corrupt overlapping-window`.
 
-**`duplicate_episodes`** — no byte-identical state/action pairs across
-episodes (WARN; says which episodes pair up). Reproduce: `--corrupt
+**`duplicate_episodes`** — no identical state/action trajectories after float64 conversion
+across loaded episodes (WARN; says which episodes pair up). Reproduce: `--corrupt
 duplicate-episode`.
 
-**`training_readiness`** — episodes long enough for your policy's
-`chunk_size × horizon`; SKIP until you configure `chunk_size`.
+**`training_readiness`** requires at least `chunk_size + 1` frames per episode.
+It skips until you configure `chunk_size` (the policy action horizon).
 
 ## Video
 

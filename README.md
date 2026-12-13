@@ -14,13 +14,49 @@ tailor is a data-refinement pipeline for robot learning datasets (LeRobot **v2.0
 
 - **Accept** — verify incoming distributed datasets: format-version compliance, metadata-vs-data consistency ("does the package match the label"), transfer integrity, dims and stats vs your training config
 - **Cut** — episode-level filtering (frame-level issues escalate to episode removal to preserve action-chunk coherence)
-- **Sew** — deterministic cleaning only: timestamp rebuild, stats recompute. No imputation, no video re-encode (planned — see roadmap)
+- **Sew** — deterministic cleaning only: timestamp rebuild, stats recompute. Recipes also support optional H.264 encoding.
 - **Re-check** — cleaned output must pass the acceptance suite again before release
 - **Register** — provenance ledger: source version, dropped episodes + why, recipe hash
 
 Declarative recipes (YAML) in git; every dataset is reproducible and auditable.
 
 *tailor-made datasets for your training.*
+
+## Field review
+
+The development checkout has 17 commands and 26 acceptance checks. Run `uv sync --locked` in this branch, then use `uv run tailor` for the examples below. See [local benchmarks](docs/performance.md).
+
+Check batch coverage and long holds, review linked camera streams with state and action traces, then export decisions from the browser. Combine the saved marks with acceptance findings in an Excel queue.
+
+```bash
+tailor coverage ./source --labels examples/labels.csv --quotas examples/quotas.json
+tailor idle ./source --json > idle.json
+tailor view ./source --episode 0 --html player.html --report idle.json
+tailor rework ./source --marks review-0.json --output review.xlsx
+```
+
+Use `tailor alignment` with documented sensor channels, LED locations and event windows. Holds are review candidates. These commands never trim trajectories. [Field workflow reference](docs/cli.md#field-workflows)
+
+## Try the development checkout
+
+```bash
+uv run tailor batch ./day1 ./day2 --jobs 2 --io-timeout 120 --json
+uv run tailor check ./source -p examples/video-review.yaml --html review.html
+uv run tailor sync examples/events.csv --reference ego --tolerance-ms 20
+```
+
+Search the local review page for video defects and whole-frame flicker.
+The synchronization example uses synthetic events and an illustrative tolerance.
+See the [recipe example](examples/prepare.yaml) for staged numeric repairs and
+optional H.264 encoding, and the [CLI reference](docs/cli.md) for constraints.
+
+### Review a final episode before dropping it
+
+Use `uv run tailor relink ./source` to check a detached last video shard.
+Compare camera views and frame data with
+`uv run tailor inspect ./source --episode 37 --candidate --html proposed.html`.
+Replace 37 with your episode ID. See [relink](docs/cli.md#relink) for how to
+create and validate a repaired copy after reviewing the content.
 
 ## Quickstart
 
@@ -31,8 +67,12 @@ pip install lerobot-tailor
 tailor check /path/to/lerobot/dataset
 tailor check dataset.zip                # zip archive (wrapper dirs peeled)
 tailor check lerobot/unitreeh1_fold_clothes   # HF repo id: meta pre-check, no full download
-tailor check lerobot/... --full               # download everything, all 25 checks
+tailor check lerobot/... --full               # download everything, run enabled checks
 ```
+
+**For a quick preflight from this checkout**, run `uv run tailor check /path/to/dataset --metadata-only --json`.
+Omit `--metadata-only` to include frames and videos. On slow storage, add `--io-timeout 120`
+to set a two-minute deadline (exit 124). JSON reports include the scope and number of episodes loaded.
 
 ```
 ┏━━━━━━━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━━━┓
@@ -60,12 +100,20 @@ Downloads cache under `~/.cache/tailor-hf/`.
 
 Exit codes make it a CI gate: **0** accepted · **1** rejected · **2** unreadable
 (`--fail-on-warn` makes WARN exit 1 too). `--json` emits machine-readable output,
-`--markdown report.md` writes a PR/dataset-card friendly report, `--max-episodes N`
-samples N episodes of huge datasets — a convenience sample, defaulting to the
-tail (`--sample last`): tail-end episodes are a common corruption site that a
-first-N sample never sees. `--fail-on-skip` exits 3 when any check was SKIPped
-(remote meta-only runs leave file-dependent checks unjudged — green is not a
-full pass there).
+`--markdown report.md` writes a PR/dataset-card friendly report, and progress
+appears on stderr. `--max-episodes N` samples up to N episodes' Parquet frame
+data, starting from the end by default (`--sample last`). Dataset-wide
+metadata and video checks still run. `--fail-on-skip` exits 3 when any check
+was skipped. `--io-timeout SECONDS` sets a deadline for the entire check,
+including input loading, and exits 124 if the deadline expires.
+
+Revisit specific episodes and reuse deep video measurements across runs.
+Keep the cache outside the dataset. Review thresholds can change between runs.
+See [the CLI reference](docs/cli.md#check) for sampling limits.
+
+```bash
+tailor check ./dataset --episodes 0,17,37 -p examples/video-review.yaml --cache-dir ./review-cache
+```
 
 ## Filter — the Cut stage
 
@@ -215,7 +263,7 @@ checks and nine benign-finding scenarios (a binary gripper dimension trips
 range-edge pegging in every episode by construction; sampled stats drift is
 expected under `--max-episodes`), plus the SKIP-is-not-a-pass trap.
 
-## The 25 acceptance checks
+## The 26 acceptance checks
 
 | check | catches |
 | --- | --- |
@@ -227,22 +275,23 @@ expected under `--max-episodes`), plus the SKIP-is-not-a-pass trap.
 | total_frames | declared total ≠ sum of episode lengths |
 | episode_lengths | zero/negative lengths; very short episodes that break chunked sampling |
 | task_indices | task references out of range; declared task count mismatch |
-| state_action_dims | state/action dims ≠ info.json features |
-| nan_inf | non-finite values in state/action |
+| state_action_dims | missing columns or shape mismatches for declared state and action features |
+| nan_inf | non-finite values in numeric feature columns |
 | timestamps | non-monotonic timestamps; frame spacing deviating >10% from 1/fps |
 | stats_recompute | declared stats.json mean/std drifting from recomputed values |
 | action_quality | frozen (stuck) action runs; one action dim pegged at its declared range edge; sudden jumps beyond k·sigma |
 | video_files | declared video streams missing on disk (v2 per-episode files, v3 shard pointers) |
 | video_streams | undecodable video; frame count vs episode lengths; resolution vs declared shape; container fps vs declared fps; header duration vs decodable content (truncated recordings); rotation metadata; interlaced streams |
 | video_black | black openings/closings — lens cap left on, camera that never started (decodes only the first/last frames of each file) |
-| video_content | **deep scan, OFF by default**: full decode per video, flags frozen frames (double threshold: near-identical run + ≥25% bit-exact), mid-file black, covered lens, over-exposure, persistent blur (Laplacian vs dataset baseline, motion excluded). Enable with `video_content: {enabled: true}` in a profile |
-| video_sync | cross-camera from/to timestamp drift in one episode (v3.0 metadata; stereo rigs without hardware sync) |
+| video_content | **deep scan, OFF by default**: full decode per video, flags frozen frames (double threshold: near-identical run + ≥25% bit-exact), mid-file black, covered lens, over-exposure, persistent blur (Laplacian vs dataset baseline, motion excluded). Enable with `video_content: {enabled: true}` in a profile. Add `flicker_enabled: true` to flag periodic whole-frame brightness changes |
+| video_sync | cross-camera episode duration spread in v3 metadata, independent of file-local start offsets |
 | zero_variance | dims that never move (std < eps): normalization would divide by zero |
 | schema_consistency | column sets/dtypes drifting across episodes |
+| index_column | global frame offsets and v3 episode windows |
 | frame_continuity | dropped frames (row count vs declared length, frame_index holes) |
-| training_readiness | episodes shorter than your policy's chunk_size/horizon (configure to enable) |
+| training_readiness | episodes with at most `chunk_size` frames (configure to enable) |
 | portability | symlinks (break on transfer), stray files in data/, unexpected top-level entries |
-| duplicate_episodes | byte-identical state/action trajectories across episodes |
+| duplicate_episodes | identical float64 state/action trajectories across episodes |
 | splits | overlapping episode ranges across declared splits (train/eval leakage) |
 
 Validated on real distributed datasets across all three supported formats —
@@ -276,18 +325,14 @@ moment a sampler touches the last episode.
 
 ## Performance
 
-The suite converts each episode column to a numpy array exactly once and
-shares it across checks (`DatasetSnapshot.col_array`), probes videos through
-container metadata (`nb_frames`) in a thread pool, and vectorizes the
-run-length scans. On a synthetic 150k-frame dataset (300 episodes x 500
-frames): checks stage 0.79s -> 0.22s vs v0.5, ~11x on the pure check
-computation — the end-to-end ratio is lower because loading PyAV (~0.16s,
-one-time per process) dominates what's left. Reproduce with
-`python scripts/bench.py`.
+Run `uv run python scripts/bench.py --dataset /path/to/dataset --repeat 5` in the repository.
+This reads a local dataset and reports median milliseconds after one warmup for loading,
+checks, their combined time, self-diff and provenance. Timings exclude interpreter startup.
+Compare frame counts and check statuses alongside times across revisions.
 
 ## Status
 
-v0.10.0: 25 acceptance checks (video depth included), `filter` / `clean` /
+26 acceptance checks (video depth included), `filter` / `clean` /
 provenance ledger, `diff` and `datasheet`, and the full reference docs under
 `docs/`. Roadmap, in priority order:
 

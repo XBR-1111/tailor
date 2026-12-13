@@ -3,7 +3,6 @@
 import hashlib
 import json
 import re
-import shutil
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,11 +13,11 @@ import yaml
 from tailor import __version__
 from tailor.expectations import run_all
 from tailor.filtering import FilterPlan, collect_drops, rewrite_filtered_dataset
-from tailor.ledger import append_event, event_for_filter
+from tailor.ledger import event_for_filter, publish
 from tailor.loader import load_snapshot
 from tailor.model import Status
 from tailor.profile import load_profile, parse_profile
-from tailor.source import looks_like_repo_id, resolve_input
+from tailor.source import looks_like_repo_id, resolve_input, stage_dataset
 
 
 @dataclass(frozen=True)
@@ -33,6 +32,9 @@ class Recipe:
     dedupe: bool
     drop_episodes: set[int]
     min_length: int | None
+    clean_stats: bool = False
+    clean_timestamps: bool = False
+    crf: int | None = None
 
 
 def _mapping(value: Any, name: str, keys: set[str]) -> dict:
@@ -62,7 +64,9 @@ def load_recipe(path: Path) -> Recipe:
     except yaml.YAMLError as exc:
         raise ValueError(f"invalid recipe YAML: {exc}") from exc
     recipe = _mapping(
-        raw, "recipe", {"version", "dataset", "output", "profile", "checks", "filter"}
+        raw,
+        "recipe",
+        {"version", "dataset", "output", "profile", "checks", "filter", "clean", "reencode"},
     )
     if type(recipe.get("version")) is not int or recipe["version"] != 1:
         raise ValueError("recipe.version must be 1")
@@ -90,6 +94,15 @@ def load_recipe(path: Path) -> Recipe:
     min_length = filters.get("min_length")
     if min_length is not None and (type(min_length) is not int or min_length < 1):
         raise ValueError("filter.min_length must be a positive integer")
+    clean = _mapping(recipe.get("clean", {}), "clean", {"stats", "timestamps"})
+    if any(type(value) is not bool for value in clean.values()):
+        raise ValueError("clean.stats and clean.timestamps must be boolean")
+    crf = None
+    if "reencode" in recipe:
+        encoding = _mapping(recipe["reencode"], "reencode", {"crf"})
+        crf = encoding.get("crf")
+        if type(crf) is not int or not 0 <= crf <= 51:
+            raise ValueError("reencode.crf must be an integer between 0 and 51")
     return Recipe(
         path,
         hashlib.sha256(content).hexdigest(),
@@ -101,6 +114,9 @@ def load_recipe(path: Path) -> Recipe:
         dedupe,
         set(explicit),
         min_length,
+        clean.get("stats", False),
+        clean.get("timestamps", False),
+        crf,
     )
 
 
@@ -122,20 +138,26 @@ def run_recipe(recipe: Recipe, *, apply: bool = False) -> tuple[dict[str, Any], 
     with TemporaryDirectory(prefix="tailor-recipe-source-") as temp:
         source = _resolve_source(recipe, Path(temp))
         snap = load_snapshot(source)
-        if not snap.readable or (snap.info or {}).get("codebase_version") != "v3.0":
+        if not snap.readable or not snap.v3:
             raise ValueError("recipe requires a readable LeRobot v3.0 dataset")
         findings = run_all(snap, profile=recipe.profile)
+        # Leave requested repairs for the staged copy, preserving unrelated
+        # failures for episode selection and the original report for audit.
+        repairs = {"timestamps": recipe.clean_timestamps, "stats_recompute": recipe.clean_stats}
+        selection = [r for r in findings if not repairs.get(r.name)]
         decision = collect_drops(
             snap,
             explicit=recipe.drop_episodes,
             min_length=recipe.min_length,
             dedupe=recipe.dedupe,
-            from_check=findings if recipe.from_check else None,
+            from_check=selection if recipe.from_check else None,
             drop_warn=recipe.drop_warn,
         )
-        plan = FilterPlan(decision, findings)
+        plan = FilterPlan(decision, selection)
         plan_json = plan.as_dict(source, recipe.output)
         plan_json["dataset"] = recipe.dataset
+        plan_json["clean"] = {"stats": recipe.clean_stats, "timestamps": recipe.clean_timestamps}
+        plan_json["reencode"] = None if recipe.crf is None else {"codec": "h264", "crf": recipe.crf}
         profile_digest = hashlib.sha256(
             json.dumps(recipe.profile, sort_keys=True).encode()
         ).hexdigest()
@@ -147,33 +169,46 @@ def run_recipe(recipe: Recipe, *, apply: bool = False) -> tuple[dict[str, Any], 
         }
         result = {
             "schema_version": 1,
-            "status": "planned",
+            "status": "blocked" if plan.error else "planned",
             "provenance": record,
             "plan": plan_json,
             "source_checks": [asdict(item) for item in findings],
             "output_checks": None,
             "error": plan.error,
         }
-        if plan.error:
-            result["status"] = "blocked"
-            return result, 1
-        if not apply:
-            return result, 0
+        if plan.error or not apply:
+            return result, int(bool(plan.error))
 
-        target = recipe.output
-        if target.resolve().is_relative_to(source):
-            raise ValueError("output must be outside the source dataset")
-        if target.exists() or target.is_symlink():
-            raise FileExistsError(f"output already exists: {target}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix=".tailor-stage-", dir=target.parent) as temp_output:
-            staged = Path(temp_output) / "dataset"
-            if decision.n_drop:
-                rewrite_filtered_dataset(source, staged, decision)
-            else:
-                shutil.copytree(
-                    source, staged, symlinks=True, ignore=shutil.ignore_patterns(".cache")
+        def filter_copy(staged: Path) -> None:
+            rewrite_filtered_dataset(source, staged, decision)
+
+        with stage_dataset(
+            source, recipe.output, filter_copy if decision.n_drop else None
+        ) as staged:
+            operations: dict[str, Any] = {}
+            if any(repairs.values()):
+                from tailor.cleaning import apply_clean
+                from tailor.expectations import check_episode_files
+
+                candidate = load_snapshot(staged)
+                if not candidate.readable or check_episode_files(candidate).status == Status.FAIL:
+                    raise ValueError("clean requires complete readable frame files")
+                if recipe.clean_timestamps and candidate.fps is None:
+                    raise ValueError("timestamp repair requires valid fps")
+                report = apply_clean(
+                    candidate, stats=recipe.clean_stats, timestamps=recipe.clean_timestamps
                 )
+                operations["clean"] = {
+                    "stats_rewritten": report.stats_rewritten,
+                    "timestamp_files": len(report.timestamp_files),
+                    "timestamp_rows": report.timestamp_rows,
+                }
+                del candidate
+            if recipe.crf is not None:
+                from tailor.transcode import encode_staged
+
+                operations["reencode"] = encode_staged(staged, recipe.crf)
+            result["operations"] = operations
             output_snap = load_snapshot(staged)
             recheck = run_all(output_snap, profile=recipe.profile)
             result["output_checks"] = [asdict(item) for item in recheck]
@@ -186,10 +221,6 @@ def run_recipe(recipe: Recipe, *, apply: bool = False) -> tuple[dict[str, Any], 
                 result["error"] = "output episode count does not match the filter plan"
                 return result, 1
             event = event_for_filter(source, snap, decision.drop, staged)
-            event["recipe"] = record
-            append_event(staged, event)
-            if target.exists() or target.is_symlink():
-                raise FileExistsError(f"output already exists: {target}")
-            staged.rename(target)
+            publish(staged, recipe.output, event | {"recipe": record, "operations": operations})
         result["status"] = "accepted"
         return result, 0

@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
       - run: uv python install 3.12
-      - run: uv sync
+      - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy src
@@ -28,8 +28,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
       - run: uv python install ${{ matrix.python }}
-      - run: uv sync --python ${{ matrix.python }}
+      - run: uv sync --locked --python ${{ matrix.python }}
       - run: uv run pytest --cov=tailor --cov-report=term
+      - name: Smoke test benchmark on both dataset formats
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: uv run python scripts/bench.py --episodes 3 --frames 20 --repeat 1
 
   lerobot-compat:
     # Canary for the optional [lerobot] extra: re-resolve to the NEWEST
@@ -44,7 +47,7 @@ jobs:
           enable-cache: true
       - run: uv python install 3.12
       - run: uv lock --upgrade-package lerobot
-      - run: uv sync --python 3.12 --extra lerobot
+      - run: uv sync --locked --python 3.12 --extra lerobot
       - name: fixture -> check -> filter end-to-end
         run: |
           uv run python scripts/make_fixture.py "$RUNNER_TEMP/ds_v3" --format v3.0

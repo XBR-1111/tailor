@@ -1,0 +1,132 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src file:">
+<title>Tailor · 轨迹复核</title>
+<style>
+*{box-sizing:border-box}body{background:#f4f6f4;color:#163934;font:15px/1.55 system-ui;margin:3vw auto;padding:0 4vw;max-width:1350px}
+header,nav,footer,.track{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:22px;margin:0;overflow-wrap:anywhere}header b,button.primary{background:#116356;color:white;padding:8px 16px;border-radius:8px}
+section{background:white;border:1px solid #dce5df;padding:18px;border-radius:14px;margin:16px 0}
+#cams{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:14px}
+article{overflow-wrap:anywhere;color:#4a665e}video{width:100%;background:#123;border-radius:9px;display:block;margin-top:8px;max-height:44vh}
+button,select,input{font:inherit;color:inherit;border:1px solid #ccdbd5;background:white;border-radius:8px;padding:8px;max-width:100%}
+button{cursor:pointer}button:hover{border-color:#116356}input{flex:1;min-width:120px;accent-color:#116356}
+output{font-variant-numeric:tabular-nums}canvas{width:100%;height:96px;cursor:crosshair}#flags{margin-top:12px}
+#flags button{background:#fff3df;border:0;margin:3px;color:#864409}small{color:#516b65}
+.track{border-top:1px solid #dfebe5;padding:12px 0}#marks{overflow-wrap:anywhere}li{margin:5px}
+</style>
+<header><b>TAILOR</b><h1></h1></header>
+<section><div id="cams"></div>
+<p><small>按帧号和标称帧率联动，不能证明硬件同步。左右方向键逐帧查看，空格播放。</small></p>
+<nav><button id="prev">上一帧</button><button class="primary" id="play">播放</button>
+<button id="next">下一帧</button><input type="range" id="seek" aria-label="帧号" min="0" value="0"><output id="clock"></output></nav>
+<div id="flags"></div></section>
+<section id="plots"></section>
+<section><footer><input id="note" placeholder="记录原因或现场备注" aria-label="备注">
+<button data-mark="keep">保留</button><button data-mark="review">待复核</button><button data-mark="recapture">建议重采</button>
+<button id="save" class="primary">导出标记</button></footer><ol id="marks"></ol>
+<small>标记保存在当前页面内存中，关闭前请导出 JSON。不会修改原始数据。</small></section>
+<script>
+const data=__DATA__;
+const $=s=>document.querySelector(s),last=data.length-1,marks=[],cameras=[],charts=[];
+function add(parent,tag,text=''){
+ const node=document.createElement(tag); node.textContent=text;parent.append(node);return node;
+}
+$('h1').textContent=data.name+'  /  Episode '+data.episode;
+$('#seek').max=last;
+for(const [name,src] of Object.entries(data.cameras)){
+ const box=add($('#cams'),'article',name);
+ if(!src){add(box,'p','缺失视频或无效片段');continue}
+ const [url,start,end]=src,v=add(box,'video'),status=add(box,'span');
+ v.muted=true; v.playsInline=true; v.preload='auto';
+ v.onerror=()=>status.textContent='无法读取，请检查文件路径和编码';
+ v.style.visibility='hidden';
+ v.onloadedmetadata=()=>render(frame,true);
+ v.onloadeddata=v.onseeked=()=>v.style.visibility='visible';
+ v.src=url;cameras.push({v,start,end,status});
+}
+if(!$('#cams').children.length)add($('#cams'),'small','无相机数据');
+for(const group of ['observation.state','action','timestamp']){
+ const names=Object.keys(data.tracks).filter(k=>k.startsWith(group+'['));
+ if(!names.length)continue;
+ const row=add($('#plots'),'div');row.className='track';
+ const select=add(row,'select'),label=add(row,'output'),canvas=add(row,'canvas');
+ for(const name of names)add(select,'option',name);
+ select.onchange=()=>draw();canvas.width=1200;canvas.height=120;
+ canvas.onclick=e=>go(Math.round(e.offsetX/canvas.clientWidth*last));
+ let values,base;
+ function draw(){
+  const ctx=canvas.getContext('2d'),a=data.tracks[select.value];
+  if(values!==a){
+   values=a;
+   let lo=Infinity,hi=-Infinity;
+   for(const x of a)if(x!==null){lo=Math.min(lo,x);hi=Math.max(hi,x)}
+   ctx.fillStyle='#f2f7f5';ctx.fillRect(0,0,1200,120);
+   ctx.beginPath();let gap=true;
+   a.forEach((x,i)=>{
+    if(x===null){gap=true;return}
+    const px=i/Math.max(last,1)*1199,py=hi===lo?60:110-(x-lo)/(hi-lo)*100;
+    if(gap)ctx.moveTo(px,py);else ctx.lineTo(px,py);gap=false;
+   });
+   ctx.strokeStyle='#087c70';ctx.lineWidth=2;ctx.stroke();base=ctx.getImageData(0,0,1200,120);
+  }
+  ctx.putImageData(base,0,0);ctx.fillStyle='#d35f24';ctx.fillRect(frame/Math.max(last,1)*1197,0,3,120);
+  label.textContent=a[frame]===null?'缺失':a[frame].toFixed(5);
+ }
+ charts.push(draw);
+}
+let frame=0,playing=false,origin=0,animation;
+function render(i,force=false){
+ frame=Math.min(last,Math.max(0,i));const t=frame/data.fps;
+ $('#seek').value=frame;$('#clock').textContent=frame+' / '+last+' · '+t.toFixed(3)+' s';
+ for(const {v,start,end,status} of cameras){
+  if(v.error||!v.readyState)continue;
+  const target=start+t;
+  v.hidden=target>=Math.min(end,v.duration)-1e-6;
+  v.style.display=v.hidden?'none':'block';
+  if(v.hidden){v.pause();status.textContent='超出片段';continue}
+  status.textContent='';
+  if(force||Math.abs(v.currentTime-target)>1/data.fps){
+   if(force&&Math.abs(v.currentTime-target)>1/data.fps)v.style.visibility='hidden';
+   v.currentTime=target;
+  }
+  if(playing&&v.paused)v.play().catch(()=>{status.textContent='无法播放'});
+ }
+ charts.forEach(draw=>draw());
+}
+function go(i){
+ cancelAnimationFrame(animation);playing=false;$('#play').textContent='播放';
+ cameras.forEach(({v})=>v.pause());render(i,true);
+}
+function tick(){
+ const i=Math.floor((performance.now()-origin)*data.fps/1000);
+ if(i>=last){go(last);return}
+ if(i!==frame)render(i);
+ animation=requestAnimationFrame(tick);
+}
+$('#play').onclick=()=>{
+ if(playing)return go(frame);
+ if(frame===last)go(0);
+ playing=true;$('#play').textContent='暂停';origin=performance.now()-frame*1000/data.fps;
+ render(frame,true);animation=requestAnimationFrame(tick);
+};
+$('#seek').oninput=e=>go(+e.target.value);$('#next').onclick=()=>go(frame+1);$('#prev').onclick=()=>go(frame-1);
+document.onkeydown=e=>{
+ if(e.target.matches('input,select,button'))return;
+ const b={ArrowLeft:'#prev',ArrowRight:'#next',' ':'#play'}[e.key];
+ if(b){e.preventDefault();$(b).click()}
+};
+for(const f of data.flags)add($('#flags'),'button',f.label+' · '+f.frame).onclick=()=>go(f.frame);
+for(const b of document.querySelectorAll('[data-mark]'))b.onclick=()=>{
+ go(frame);const mark={episode:data.episode,frame,decision:b.dataset.mark,notes:$('#note').value};
+ marks.push(mark);$('#note').value='';
+ const li=add($('#marks'),'li');add(li,'button',frame+' · '+b.textContent+' '+mark.notes).onclick=()=>go(mark.frame);
+ add(li,'button','撤销').onclick=()=>{marks.splice(marks.indexOf(mark),1);li.remove()};
+};
+$('#save').onclick=()=>{
+ const a=document.createElement('a');
+ a.href=URL.createObjectURL(new Blob([JSON.stringify({fingerprint:data.fingerprint,marks})],{type:'application/json'}));
+ a.download='review-'+data.episode+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+go(0);
+</script></html>

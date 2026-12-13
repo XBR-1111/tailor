@@ -1,10 +1,4 @@
-"""Deterministic repairs (the clean stage): stats recompute + timestamp rebuild.
-
-Everything is metadata-level: parquet timestamps and meta/stats.json. No
-lerobot dependency — the CLI runs a dry-run by default and only writes with
---apply, backing up every replaced file outside the dataset root so
-portability checks stay clean.
-"""
+"""Back up originals before changing timestamps or numerical statistics."""
 
 import json
 import mmap
@@ -22,7 +16,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from tailor.model import DatasetSnapshot
+from tailor.model import DatasetSnapshot, numeric_matrix
 from tailor.stats import RunningStats
 
 _NUMERIC_COLS = (
@@ -81,7 +75,7 @@ def recompute_stats(
                 if col == "timestamp" and path in to_repair:
                     arr, _ = _timestamp_values(df, fps)
                 else:
-                    arr = np.stack([np.asarray(v, dtype=float) for v in df[col]])
+                    arr = numeric_matrix(df[col])
                 if not np.isfinite(arr).all():
                     raise ValueError(f"cannot recompute {col!r}: non-finite values in {path}")
                 yield col, arr.reshape(len(arr), -1)
@@ -138,6 +132,25 @@ def recompute_stats(
     return out
 
 
+def stats_drift(old: dict, fresh: dict) -> list[tuple[str, str, float]]:
+    """Preview rewrite noise separately from the acceptance tolerance."""
+    changes = []
+    for col, values in fresh.items():
+        if col == "timestamp" or col not in old:
+            continue
+        for key, value in values.items():
+            if key not in ("mean", "std") and not _QUANTILE_KEY.fullmatch(key):
+                continue
+            if key not in old[col]:
+                continue
+            a, b = np.asarray(old[col][key], float), np.asarray(value, float)
+            if a.shape == b.shape and a.size:
+                delta = float((np.abs(a - b) / np.maximum(np.abs(a), 1e-9)).max())
+                if delta > 1e-3:
+                    changes.append((col, key, delta))
+    return changes
+
+
 def _timestamp_values(df: pd.DataFrame, fps: float) -> tuple[np.ndarray, np.ndarray]:
     old = df["timestamp"].to_numpy()
     expected = df["frame_index"].to_numpy(dtype=float) / fps
@@ -148,17 +161,14 @@ def _timestamp_values(df: pd.DataFrame, fps: float) -> tuple[np.ndarray, np.ndar
 
 
 def detect_timestamp_changes(snap: DatasetSnapshot, fps: float) -> tuple[list[Path], int]:
-    """Which files/rows would change under a timestamp rebuild. Writes nothing.
-
-    Dry-runs must go through this, never through the writer: the whole point
-    of a dry-run is that disk state is untouched.
-    """
+    """Preview the files and rows that timestamp reconstruction would change."""
     changed_files: list[Path] = []
     changed_rows = 0
     for f in _data_files(snap):
-        df = pd.read_parquet(f)
-        if "frame_index" not in df.columns or "timestamp" not in df.columns:
-            continue
+        with pq.ParquetFile(f) as parquet:
+            if not {"frame_index", "timestamp"}.issubset(parquet.schema_arrow.names):
+                continue
+            df = parquet.read(columns=["frame_index", "timestamp"]).to_pandas()
         _, diff = _timestamp_values(df, fps)
         if not diff.any():
             continue
@@ -196,12 +206,7 @@ def _stage_timestamps(fps: float, files: list[Path], pending: ExitStack) -> None
 
 
 def rebuild_timestamps(snap: DatasetSnapshot, fps: float) -> tuple[list[Path], int]:
-    """Detect + write in one call. Only for callers that own the backup step.
-
-    apply_clean does backup-then-write via detect + _stage_timestamps; this
-    convenience wrapper exists for programmatic use where detection and the
-    write happen in the same breath.
-    """
+    """Rebuild changed files. The caller is responsible for backups."""
     files, rows = detect_timestamp_changes(snap, fps)
     with ExitStack() as pending:
         _stage_timestamps(fps, files, pending)
@@ -210,9 +215,8 @@ def rebuild_timestamps(snap: DatasetSnapshot, fps: float) -> tuple[list[Path], i
 
 def apply_clean(snap: DatasetSnapshot, *, stats: bool, timestamps: bool) -> CleanReport:
     """Back up then rewrite. Backups land in <root>_pre_clean/ (outside the root)."""
-    report = CleanReport()
     if not (stats or timestamps):
-        return report
+        return CleanReport()
     fps = float((snap.info or {}).get("fps", 0)) if timestamps else 0.0
     files, rows = detect_timestamp_changes(snap, fps) if 0 < fps < np.inf else ([], 0)
     stats_path = _stats_path(snap)
@@ -224,7 +228,6 @@ def apply_clean(snap: DatasetSnapshot, *, stats: bool, timestamps: bool) -> Clea
     root = snap.root.resolve()
     backup = root.parent / f"{root.name}_pre_clean"
     backup.mkdir(parents=True, exist_ok=True)
-    report.backup_dir = backup
 
     def _backup(p: Path) -> None:
         rel = p.relative_to(snap.root)
@@ -245,7 +248,4 @@ def apply_clean(snap: DatasetSnapshot, *, stats: bool, timestamps: bool) -> Clea
             replacement = pending.enter_context(_replacement_file(stats_path))
             replacement.write_bytes(serialized)
         _stage_timestamps(fps, files, pending)
-    report.stats_rewritten = serialized is not None
-    report.timestamp_files = files
-    report.timestamp_rows = rows
-    return report
+    return CleanReport(serialized is not None, files, rows, backup)

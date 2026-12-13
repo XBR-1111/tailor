@@ -4,6 +4,50 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `alignment` matches threshold events from video regions and sensor columns.
+- `idle` locates sustained holds and `coverage` compares labels with quotas.
+- `view` links local camera playback with frame data. `rework` exports check
+  findings and optional human review marks as JSON or Excel.
+- `check` and `batch` accept `--episodes` for targeted review and `--cache-dir`
+  for optional video measurement reuse across runs and threshold changes.
+- `inspect` builds offline multi-camera contact sheets with recorded frame values.
+- `relink` previews and verifies a detached final v3 video shard, then optionally
+  writes a rechecked copy with an audit record.
+- Batch checks with isolated workers and per-dataset deadlines.
+- Matched-event CSV timing diagnostics with offsets and estimated clock drift.
+- Optional video flicker warnings, structured video spans and local HTML review.
+- Staged v3 recipe repairs and H.264 re-encoding with frame timestamp verification.
+- Local `check --metadata-only` preflight and JSON scope with episode counts.
+- Repeatable local benchmarks with `scripts/bench.py --dataset PATH`.
+
+### Changed
+- `inspect` seeks across sparse sample gaps and reads small Parquet groups
+  directly. `alignment` locates event windows on sorted timestamps.
+- `batch` reuses workers and retains individual deadlines for timed checks.
+- Sampled v3 checks filter Parquet rows before pandas conversion and seek
+  to requested video intervals on regular timelines.
+- Metadata commands and simple filter previews avoid reading frame tables.
+- Statistics merge incrementally. Timestamp detection reads only two columns.
+- Invalid profile thresholds and duplicate episode IDs fail before frame loading.
+- The video edge check follows the final keyframe through the end of the file
+  to catch black endings even across long keyframe intervals.
+- Dataset comparison reports missing videos and added or removed video pointers.
+- `tailor check` reports progress on stderr. `--io-timeout SECONDS` sets a
+  deadline for the whole check, including input loading, and exits 124 on timeout.
+
+### Fixed
+- `video_sync` compares coverage durations across camera files whose time origins
+  may differ. Use matched events to measure physical synchronization.
+- Video file checks enumerate directories in batches and reuse lookups for
+  shared shards, reducing file metadata queries on network storage.
+- `nan_inf` detects non-finite values in declared custom numeric columns.
+- `state_action_dims` checks the declared state dimension and allows datasets
+  that omit the action feature.
+- `--max-episodes` help clarifies that the limit applies to Parquet frame data.
+
 ## [0.14.1] — 2026-11-19
 
 ### Fixed

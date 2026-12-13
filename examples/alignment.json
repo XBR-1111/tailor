@@ -1,0 +1,8 @@
+{
+  "reference": "trigger",
+  "signals": {
+    "trigger": {"column": "trigger", "index": 0, "threshold": 0.5},
+    "led": {"camera": "observation.images.top", "roi": [2, 2, 12, 12], "threshold": 128}
+  },
+  "windows": {"pulse1": [0, 1], "pulse2": [1, 2]}
+}

@@ -1,16 +1,24 @@
-"""V3 video timestamp pointers must select frames from the referenced shard."""
+"""Video file discovery and v3 timestamp pointers."""
 
+import errno
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from tailor.expectations import check_video_content, check_video_files, check_video_streams
+from tailor.expectations import (
+    check_video_black,
+    check_video_content,
+    check_video_files,
+    check_video_streams,
+)
 from tailor.filtering import collect_drops
 from tailor.loader import load_snapshot
-from tailor.model import Status
+from tailor.model import DatasetSnapshot, Status
 
+VIDEO_KEY = "observation.images.top"
 VIDEO_START = "videos/observation.images.top/from_timestamp"
 VIDEO_END = "videos/observation.images.top/to_timestamp"
 
@@ -70,6 +78,12 @@ def test_out_of_bounds_intervals_fail_stream_and_deep_checks(video_dataset: Path
     assert streams.details["episodes"] == [0, 1, 2]
     assert content.status == Status.FAIL
     assert "ep 0: no decoded frames in [3600, 3602)s" in content.details["problems"][0]
+    from tailor.review import review_html
+
+    page = review_html(snap.root, [content], "test")
+    assert "No playable interval" in page
+    assert "no decoded frames in [3600, 3602)s" in page
+    assert 'href="file:' not in page
 
 
 def test_shared_short_shard_attributes_only_out_of_bounds_episode(
@@ -146,3 +160,113 @@ def test_retained_v3_video_gap_is_only_a_warning(video_dataset: Path) -> None:
     assert files.status == Status.WARN
     assert streams.status == Status.PASS
     assert content.status == Status.PASS
+
+
+def _video_paths(root: Path, version: str) -> tuple[DatasetSnapshot, Path, list[Path]]:
+    info = {"codebase_version": version, "features": {VIDEO_KEY: {"dtype": "video"}}}
+    episodes = [
+        {
+            "episode_index": idx,
+            f"videos/{VIDEO_KEY}/chunk_index": 0,
+            f"videos/{VIDEO_KEY}/file_index": 0,
+            VIDEO_START: idx,
+            VIDEO_END: idx + 1,
+        }
+        for idx in range(2)
+    ]
+    if version == "v3.0":
+        directory = root / "videos" / VIDEO_KEY / "chunk-000"
+        files = [directory / "file-000.mp4"]
+    else:
+        directory = root / "videos" / "chunk-000" / VIDEO_KEY
+        files = [directory / f"episode_{idx:06d}.mp4" for idx in range(2)]
+    directory.mkdir(parents=True)
+    for file in files:
+        file.touch()
+    return DatasetSnapshot(root=root, info=info, episodes=episodes), directory, files
+
+
+@pytest.mark.parametrize("version", ["v2.1", "v3.0"])
+def test_video_files_scans_chunk_directory_once(
+    tmp_path: Path, version: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap, directory, _ = _video_paths(tmp_path, version)
+    scandir = os.scandir
+    scans = []
+    old_is_file = Path.is_file
+
+    def record_scan(path):
+        scans.append(path)
+        return scandir(path)
+
+    def reject_per_file_stat(path):
+        assert path.suffix != ".mp4"
+        return old_is_file(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "scandir", record_scan)
+        m.setattr(Path, "is_file", reject_per_file_stat)
+        result = check_video_files(snap)
+
+    assert result.status == Status.PASS
+    assert scans.count(directory) == 1
+
+
+def test_video_files_reports_progress_during_large_scan(tmp_path: Path) -> None:
+    (tmp_path / "videos").mkdir()
+    snap = DatasetSnapshot(
+        root=tmp_path,
+        info={"codebase_version": "v2.1", "features": {VIDEO_KEY: {"dtype": "video"}}},
+        episodes=[{"episode_index": idx} for idx in range(10_001)],
+    )
+    progress: list[str] = []
+
+    assert check_video_files(snap, on_progress=progress.append).status == Status.FAIL
+    assert progress == ["video_files: checked 10,000/10,001 video paths"]
+
+
+@pytest.mark.parametrize("version", ["v2.1", "v3.0"])
+def test_video_files_requires_regular_files_and_follows_symlinks(
+    tmp_path: Path, version: str
+) -> None:
+    snap, _, files = _video_paths(tmp_path, version)
+    path = files[0]
+    target = path.with_suffix(".target")
+    path.rename(target)
+    path.symlink_to(target.name)
+    assert check_video_files(snap).status == Status.PASS
+
+    target.unlink()
+    assert check_video_files(snap).status == Status.FAIL
+
+    path.unlink()
+    path.mkdir()
+    result = check_video_files(snap)
+    assert result.status == Status.FAIL
+    assert result.details["missing"] == [f"{VIDEO_KEY}: {path.relative_to(tmp_path)}"]
+
+
+def test_video_scans_report_directory_io_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snap, directory, _ = _video_paths(tmp_path, "v3.0")
+    scandir = os.scandir
+
+    def deny_chunk(path):
+        if path == directory:
+            raise OSError(errno.EIO, "simulated read failure", str(path))
+        return scandir(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "scandir", deny_chunk)
+        for check in (
+            check_video_files,
+            check_video_streams,
+            check_video_black,
+            check_video_content,
+        ):
+            result = check(snap, {"enabled": True})
+            assert result.status == Status.FAIL
+            assert "unable to verify video storage" in result.message
+            assert "simulated read failure" in result.message
+            assert "missing" not in result.details

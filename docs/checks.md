@@ -1,9 +1,8 @@
 # The 26 acceptance checks
 
-Every check is independent, read-only and cheap by default: the whole suite
-runs in about 3 s on 1.4 GB of real data. Each result is PASS, WARN, FAIL, or
-SKIP (SKIP means "not applicable" — no file to look at, no config to judge
-against — and never counts against the verdict).
+Results are PASS, WARN, FAIL or SKIP. Skips do not change the default verdict.
+Use `--fail-on-skip` to exit 3 on an incomplete run unless a failure or
+`--fail-on-warn` rejection takes priority. See the [CLI reference](cli.md#check).
 
 Tunables for each check live in [configuration.md](configuration.md). Reproduce
 any corruption locally with the fixture generator:
@@ -21,16 +20,16 @@ work in either direction (see configuration.md).
 
 | can WARN and FAIL | only WARN natively |
 | --- | --- |
-| `fps`, `episode_lengths`, `timestamps`, `portability` | `action_quality`, `zero_variance`, `duplicate_episodes`, `video_sync` |
+| `fps`, `episode_lengths`, `timestamps`, `portability`, `stats_recompute`, `video_files`, `video_content` | `action_quality`, `zero_variance`, `duplicate_episodes`, `video_sync` |
 
 All other checks fail closed (FAIL on any finding); promote the WARN-only
 checks to hard rejects with `severity: fail`.
 
 ## Structure and metadata
 
-**`info_json`** — `meta/info.json` exists, parses, and declares the required
-keys (fps, features, shapes). Gate for everything else: most checks SKIP when
-it fails.
+**`info_json`** checks for a readable metadata object and requires feature
+declarations, when present, to map names to objects. Separate checks validate
+FPS and dimensions. The CLI stops on unreadable dataset metadata.
 
 **`codebase_version`** — format version inside v2.0 / v2.1 / v3.0 (pin one
 version per org with `allowed`). Reproduce: `--corrupt bad-version` (v9.9).
@@ -66,16 +65,17 @@ have a reference. Remote metadata-only runs skip these checks. Reproduce with
 or `--corrupt reordered-episodes`.
 
 **`state_action_dims`** — vector dims of `observation.state` / `action`
-match the declared feature shapes.
+match the declared feature shapes. Each declared column is checked independently.
 
-**`nan_inf`** — no NaN or infinity in state/action. Reproduce: `--corrupt nan`
+**`nan_inf`** — no NaN or infinity in numeric feature columns, including custom
+columns declared in `info.json`. Reproduce: `--corrupt nan`
 (NaN at frame 5, dim 2 of episode 1).
 
 **`timestamps`** — monotonically increasing; frame spacing within
 `spacing_tolerance` of 1/fps. Reproduce: `--corrupt dup-timestamp`
 (episode 0 stamped all-zero).
 
-**`stats_recompute`** — declared `meta/stats.json` mean/std match values
+**`stats_recompute`** — declared state and action mean, std, min and max in `meta/stats.json` match values
 recomputed from the parquet, within `mean_tolerance`. Severity tracks
 coverage: below `coverage_threshold` (default 95%) of `total_frames` sampled,
 drift downgrades to WARN naming the coverage — a subset cannot indict the
@@ -83,7 +83,7 @@ full-dataset stats. Catches stats generated for a different data revision.
 Reproduce: `--corrupt stats-mismatch` (action mean shifted by 0.5).
 
 **`action_quality`** — three trajectory defect classes, all WARN-level by
-default: frozen runs (`frozen_frames` consecutive identical actions), range
+default: frozen runs (`frozen_frames` consecutive unchanged transitions), range
 edge pegging (`clip_run` frames at the declared min/max), sudden jumps beyond
 `jump_sigma` std in more than `jump_ratio` of frames. Reproduce: `--corrupt
 frozen-action` (12 identical actions in episode 1).
@@ -92,8 +92,8 @@ frozen-action` (12 identical actions in episode 1).
 constant column would divide by zero in normalization. Reproduce:
 `--corrupt zero-variance` (state dim 0 pinned at 0.5).
 
-**`schema_consistency`** — column sets and dtypes identical across every
-parquet in the dataset. A schema that drifts between episodes breaks
+**`schema_consistency`** — column names, order and dtypes identical across loaded
+episodes. A schema that drifts between episodes breaks
 training-loop concatenation. Reproduce: `--corrupt schema-drop` (v2: episode 1
 loses `observation.state`).
 
@@ -113,12 +113,12 @@ and timestamps untouched. Offsets accumulate declared lengths, so the verdict
 holds under `--max-episodes`. Reproduce with `--corrupt index-mislabel` or
 `--corrupt overlapping-window`.
 
-**`duplicate_episodes`** — no byte-identical state/action pairs across
-episodes (WARN; says which episodes pair up). Reproduce: `--corrupt
+**`duplicate_episodes`** — no identical state/action trajectories after float64 conversion
+across loaded episodes (WARN; says which episodes pair up). Reproduce: `--corrupt
 duplicate-episode`.
 
-**`training_readiness`** — episodes long enough for your policy's
-`chunk_size × horizon`; SKIP until you configure `chunk_size`.
+**`training_readiness`** requires at least `chunk_size + 1` frames per episode.
+It skips until you configure `chunk_size` (the policy action horizon).
 
 ## Video
 
@@ -157,7 +157,7 @@ file: a black opening (lens cap on, camera started late) or black closing
 Reproduce: `--corrupt video-blackout`.
 
 **`video_content`** — the deep scan, **OFF by default** (full decode, minutes
-per GB — enable with `video_content: {enabled: true}`). Five defect classes:
+per GB — enable with `video_content: {enabled: true}`). Content findings:
 
 | class | signal |
 | --- | --- |
@@ -167,17 +167,51 @@ per GB — enable with `video_content: {enabled: true}`). Five defect classes:
 | over-exposure | mean > 245 with std < 10, ≥1 s |
 | blur | \|Laplacian\| p99 below `blur_p99` for ≥`blur_cover` of the segment — a working camera sees something sharp at some point; only a broken or dirty lens is edge-free throughout. Variance-based per-span detection was abandoned after a real wrist camera produced 404 false positives (a close-up against a plain surface is legitimately flat) |
 
+Optional flicker screening uses the same decode. Enable it with
+`video_content: {enabled: true, flicker_enabled: true}`. It warns when most of
+the frame brightens and darkens together in a sustained cycle. Each flagged
+window needs at least 12 frames, four cycles and a sufficiently regular
+presentation timestamp cadence. Shorter episodes may be analyzed using all
+available frames. The estimated frequency is the visible frequency in the
+recording and can be aliased by the camera's sampling rate. Local or static
+rolling-shutter bands are outside this detector's scope. Repeated whole-frame
+changes from the scene can also trigger warnings, so review flagged spans.
+
+With `--json`, `video_content.details.flicker` lists all flagged spans with camera,
+episode index, episode-relative times, observed frequency in Hz and RMS
+brightness change in 8-bit grayscale levels. The counts include all spans
+and show how many video segments could and could not be assessed. A flicker
+finding produces WARN unless another content problem already produces FAIL.
+Reproduce with `--corrupt video-flicker`.
+
 v3 shards are decoded once; each episode is judged on its metadata timestamp
 segment. Segments that select no decoded frames fail. Reproduce:
 `--corrupt video-freeze` (12 repeated frames mid-episode).
 
-**`video_sync`** — v3 metadata: per-camera `from_timestamp`/`to_timestamp`
-for one episode agree within `tolerance` seconds. v2.x has no per-camera
+**`video_sync`** compares per-camera episode durations in v3 metadata.
+Each duration is `to_timestamp - from_timestamp`. A difference above
+`tolerance` seconds warns. Camera files can roll over at different times, so
+the file-local start offsets have no common origin. Equal durations cannot
+rule out a constant offset. v2.x has no per-camera
 timestamps in metadata, so this check SKIPs there — the v2 substitutes are
 `video_streams` frame-count accounting and the deep `video_content` scan.
-Catches stereo rigs without hardware sync before they reach training. Reproduce: `--corrupt video-desync`
+Use `tailor sync` with matched events to test timing beyond metadata boundaries. Reproduce: `--corrupt video-desync`
 (second camera's `to_timestamp` drifts 0.3 s in episode 1; the video file
 itself stays well-formed so only this check fires).
+
+### Detached video fixture
+
+Use a new path. The fixture generator replaces an existing directory.
+
+```bash
+python scripts/make_fixture.py ./source --format v3.0 --corrupt video-detached
+tailor relink ./source
+tailor inspect ./source --episode 2 --candidate --html proposed.html
+```
+
+The final episode spans 4–6 seconds but the first file ends at 4 seconds.
+The next file contains the missing two seconds. See [relink](cli.md#relink)
+for the output procedure.
 
 ## Portability
 

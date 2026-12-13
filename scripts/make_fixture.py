@@ -29,6 +29,8 @@ def set_scale(episodes: int, frames: int) -> None:
 
 CORRUPTIONS = (
     "nan",  # NaN in observation.state of episode 1
+    "extra-feature-nan-inf",  # non-finite values in two custom features of episode 1
+    "state-dims",  # observation.state is declared one dimension wider than the data
     "missing-file",  # delete episode 1's parquet (v2) / the data shard (v3)
     "unreadable-parquet",  # leave a present but truncated parquet file
     "frame-mismatch",  # info total_frames off by 7
@@ -43,6 +45,7 @@ CORRUPTIONS = (
     "video-blackout",  # video starts black (lens cap on / camera never started)
     "video-freeze",  # mid-video repeated frames (deep content check only)
     "video-blur",  # defocused lens: smooth gradient frames, no sharp edges
+    "video-flicker",  # coherent three-frame brightness cycle in episode 1
     "zero-variance",  # state dim 0 frozen at a constant (dead sensor)
     "schema-drop",  # v2 only: episode 1 parquet loses the observation.state column
     "dropped-frames",  # episode 0 loses frames 8-10: holes in frame_index, rows<length
@@ -54,6 +57,7 @@ CORRUPTIONS = (
     "index-mislabel",  # episode 1 index column restarts at 0 instead of the global offset
     "duplicate-episode",  # episode 2 copies episode 0's state/action trajectories
     "portability-junk",  # stray debug.log in data/ + top-level notes.txt
+    "video-detached",  # v3: final episode occupies a separate unreferenced file
     "video-desync",  # v3 only: second camera's to_timestamp drifts 0.3s in ep 1
     "orphan-shard",  # v3 only: unreferenced file-001 copies (data + video) on disk
     "video-freeze-suffix",  # tail stall: recorder holds ~1.1s after success
@@ -80,7 +84,7 @@ def _trajectory(rng: np.random.Generator, ep: int, corrupt: str | None) -> pd.Da
         action[5:17] = action[5]
     if corrupt == "dup-timestamp" and ep == 0:
         t = np.zeros(length)
-    return pd.DataFrame(
+    frames = pd.DataFrame(
         {
             "timestamp": t,
             "episode_index": ep,
@@ -90,6 +94,15 @@ def _trajectory(rng: np.random.Generator, ep: int, corrupt: str | None) -> pd.Da
             "action": list(action),
         }
     )
+    if corrupt == "extra-feature-nan-inf":
+        grip_force = np.ones(length)
+        pose = np.ones((length, 2, 2))
+        if ep == 1:
+            grip_force[0] = np.nan
+            pose[-1, 1, 1] = np.inf
+        frames["eef.grip_force"] = grip_force
+        frames["eef.pose"] = [row.tolist() for row in pose]
+    return frames
 
 
 def make_v2(out: Path, corrupt: str | None) -> Path:
@@ -260,6 +273,7 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
         black_prefix: int = 0,
         freeze_range: tuple[int, int] | None = None,
         blur: bool = False,
+        flicker_range: range = range(0),
     ) -> None:
         container = av.open(str(path), mode="w")
         stream = container.add_stream("libx264", rate=rate)
@@ -283,6 +297,9 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
                         blur1d = lambda m, k=k: np.convolve(m, k, mode="same")  # noqa: E731
                         f = np.apply_along_axis(blur1d, axis, f)
                     arr = np.clip(f, 0, 255).astype(np.uint8)
+                if i in flicker_range:
+                    delta = (24, -12, -12)[i % 3]
+                    arr = np.clip(arr.astype(np.int16) + delta, 0, 255).astype(np.uint8)
                 frozen_arr = arr
             frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
             for packet in stream.encode(frame):
@@ -316,6 +333,9 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
                 black_prefix=black,
                 freeze_range=freeze,
                 blur=(corrupt == "video-blur" and ep == 0),
+                flicker_range=range(EP_LENGTH)
+                if corrupt == "video-flicker" and ep == 1
+                else range(0),
             )
         if corrupt == "missing-video":
             (vdir / "episode_000001.mp4").unlink()
@@ -324,6 +344,9 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
         vdir = out / "videos" / VIDEO_KEY / "chunk-000"
         vdir.mkdir(parents=True, exist_ok=True)
         short = 5 if corrupt == "video-mismatch" else 0
+        if corrupt == "video-detached":
+            short = EP_LENGTH
+            encode(vdir / "file-001.mp4", EP_LENGTH)
         # 30 black frames > head_frames(24): the shard's head window is black
         black = 30 if corrupt == "video-blackout" else 0
         rate = FPS // 2 if corrupt == "video-fps" else FPS
@@ -345,6 +368,9 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
             black_prefix=black,
             freeze_range=freeze,
             blur=corrupt == "video-blur",
+            flicker_range=range(EP_LENGTH, 2 * EP_LENGTH)
+            if corrupt == "video-flicker"
+            else range(0),
         )
         if corrupt == "missing-video":
             (vdir / "file-000.mp4").unlink()
@@ -407,7 +433,18 @@ def _write_info(meta: Path, fmt: str, corrupt: str | None, total_frames: int) ->
                     "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"
                 ),
                 "features": {
-                    "observation.state": {"dtype": "float32", "shape": [STATE_DIM]},
+                    "observation.state": {
+                        "dtype": "float32",
+                        "shape": [STATE_DIM + (corrupt == "state-dims")],
+                    },
+                    **(
+                        {
+                            "eef.grip_force": {"dtype": "float32", "shape": [1]},
+                            "eef.pose": {"dtype": "float32", "shape": [2, 2]},
+                        }
+                        if corrupt == "extra-feature-nan-inf"
+                        else {}
+                    ),
                     "observation.images.top": {
                         "dtype": "video",
                         "shape": [VIDEO_SIZE, VIDEO_SIZE, 3],
@@ -440,6 +477,13 @@ def _write_info(meta: Path, fmt: str, corrupt: str | None, total_frames: int) ->
     )
 
 
+def generate(out: Path, fmt: str, corrupt: str | None) -> None:
+    maker = make_v2 if fmt == "v2.1" else make_v3
+    maker(out, corrupt)
+    if corrupt == "unreadable-parquet":
+        sorted((out / "data").rglob("*.parquet"))[0].write_bytes(b"incomplete Parquet")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path, help="output dataset directory")
@@ -448,13 +492,12 @@ def main() -> None:
     parser.add_argument("--episodes", type=int, default=3, help="episode count (default 3)")
     parser.add_argument("--frames", type=int, default=20, help="frames per episode (default 20)")
     args = parser.parse_args()
+    if args.corrupt == "video-detached" and (args.format != "v3.0" or args.episodes < 2):
+        parser.error("video-detached requires v3.0 and at least 2 episodes")
     set_scale(args.episodes, args.frames)
     if args.out.exists():
         shutil.rmtree(args.out)
-    maker = make_v2 if args.format == "v2.1" else make_v3
-    maker(args.out, args.corrupt)
-    if args.corrupt == "unreadable-parquet":
-        sorted((args.out / "data").rglob("*.parquet"))[0].write_bytes(b"incomplete Parquet")
+    generate(args.out, args.format, args.corrupt)
     tag = f" (format={args.format}" + (f", corrupt={args.corrupt})" if args.corrupt else ")")
     print(f"fixture written: {args.out}{tag}")
 

@@ -1,0 +1,10 @@
+stream,event_id,timestamp_s
+ego,flash-1,0.0
+left,flash-1,0.005
+right,flash-1,0.012
+ego,flash-2,10.0
+left,flash-2,10.006
+right,flash-2,10.015
+ego,flash-3,20.0
+left,flash-3,20.007
+right,flash-3,20.018

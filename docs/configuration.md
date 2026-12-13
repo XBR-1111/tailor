@@ -98,7 +98,11 @@ Only the checks below have tunable parameters. The other checks accept
 | `video_content` | `flat_min_s` | `1.0` | shortest covered-lens / over-exposure span reported | raise to ignore brief occlusions |
 | `video_content` | `blur_p99` | `40.0` | a frame counts as sharpness-free when its \|Laplacian\| p99 falls below this (64-px grayscale scale: normal cameras measure 76-128, a defocused lens 8-10) | raise to flag softer footage, lower to tolerate it |
 | `video_content` | `blur_cover` | `0.95` | share of a segment's frames that must be sharpness-free to report defocus | lower to catch partial defocus at the cost of wrist-camera false positives |
-| `video_sync` | `tolerance` | `0.05` | cross-camera from/to timestamp drift (seconds) per episode | raise to 0.1 for stereo rigs without hardware sync |
+| `video_content` | `flicker_enabled` | `false` | check for periodic whole-frame brightness changes during the deep scan | set together with `enabled: true` |
+| `video_content` | `flicker_min_hz` | `3.0` | lowest observable flicker frequency, in Hz | lower for slower cycles and increase the window to capture at least four cycles |
+| `video_content` | `flicker_min_rms` | `4.0` | minimum RMS brightness variation in 8-bit grayscale levels (0–255) | raise to flag only more visible changes |
+| `video_content` | `flicker_window_s` | `2.0` | target length of overlapping analysis windows, in seconds | shorten to localize bursts or lengthen for slower cycles |
+| `video_sync` | `tolerance` | `0.05` | maximum camera duration spread (seconds) per episode | calibrate against expected frame durations |
 
 ### Training
 
@@ -109,12 +113,14 @@ Only the checks below have tunable parameters. The other checks accept
 `video_content` has one subtlety: the built-in default carries
 `enabled: false`, and your profile merges on top of it — so an empty entry
 (`video_content: {}`) stays **off**. The scan runs only when you write
-`enabled: true` explicitly.
+`enabled: true` explicitly. Flicker screening is a separate opt-in with
+`flicker_enabled: true`. The three numeric flicker options take positive
+finite numbers.
 
 ## Recipes
 
 **Strict delivery gate** requires v3.0 and at least 100 frames per episode.
-It enables the deep video scan and treats camera drift and duplicates as
+It enables the deep video scan and treats unequal camera durations and duplicates as
 failures.
 
 ```yaml

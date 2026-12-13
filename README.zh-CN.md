@@ -14,13 +14,51 @@ tailor 是面向机器人学习数据集（LeRobot **v2.0 / v2.1 / v3.0**）的�
 
 - **Accept（验收）**——对分发来的数据集做入库检验：格式版本合规、元数据与数据一致（"货对不对板"）、传输完整性、维度与统计快照对齐训练配置
 - **Cut（裁剪）**——episode 级过滤（帧级问题升级为整条剔除，保住 action chunk 的连续性）
-- **Sew（缝制）**——只做确定性清洗：时戳重建、统计重算。不做插值补帧，视频重编码在路线图上未实现
+- **Sew（缝制）**——只做确定性清洗：时戳重建、统计重算。配方还可选择将视频重编码为 H.264
 - **Re-check（复检）**——清洗产物必须重新通过整套验收才算出厂
 - **Register（登记）**——血缘台账：源版本、剔除了哪些 episode 及原因、配方 hash
 
 配方用声明式 YAML 存进 git；每个数据集可复现、可审计。
 
 *tailor-made datasets for your training.*（为你的训练量身裁衣）
+
+## 采集现场复核
+
+当前开发分支提供 17 个命令和 26 项验收检查。在本分支执行 `uv sync --locked` 后，用 `uv run tailor` 运行下方示例。参见[本机性能实测](docs/performance.md)。
+
+先查看整批任务覆盖和长时间静止片段，再打开单条轨迹，联动查看多路视频、状态和动作。标记保留、待复核或建议重采，导出 JSON 后可和验收结果一起生成 Excel 清单。
+
+```bash
+tailor coverage ./source --labels examples/labels.csv --quotas examples/quotas.json
+tailor idle ./source --json > idle.json
+tailor view ./source --episode 0 --html player.html --report idle.json
+tailor rework ./source --marks review-0.json --output review.xlsx
+```
+
+对齐检测用 `tailor alignment`。请按实测的传感器通道、LED 位置和事件时间窗调整配置。静止不等于无效，工具不会自动裁剪或重采。[配置与使用说明](docs/cli.md#field-workflows)
+
+## 在当前源码分支试用新功能
+
+```bash
+uv run tailor batch ./day1 ./day2 --jobs 2 --io-timeout 120 --json
+uv run tailor check ./source -p examples/video-review.yaml --html review.html
+uv run tailor sync examples/events.csv --reference ego --tolerance-ms 20
+```
+
+批量检查会保留每份数据的结果。复核页面可按相机、轨迹和异常类型搜索，并跳到本机视频的对应时间。
+频闪检测只筛查整帧周期性亮度波动。同步示例使用合成事件，20 毫秒仅供演示。
+将 [配方示例](examples/prepare.yaml) 复制到数据目录旁，修改输入输出路径后运行
+`uv run tailor run prepare.yaml` 预览。加 `--apply` 才会向新目录写入清洗和重编码结果。
+重建时间戳会丢失原始采样间隔，重编码也可能降低画质。请按需删除相应配置。
+详见 [命令说明](docs/cli.md)。
+
+### 视频越界时先检查是否有未引用的文件
+
+如果最后一条轨迹指向视频结尾之外，先用 `uv run tailor relink ./source` 验证候选文件。
+再用 `uv run tailor inspect ./source --episode 37 --candidate --html proposed.html`
+对照各路相机画面和动作记录。将 37 换成实际轨迹编号。确认内容后，
+`uv run tailor relink ./source --apply -o ./recovered` 会在新副本中修正引用并复检。
+原始视频保持不变。详情见 [适用条件与复现示例](docs/cli.md#relink)。
 
 ## 快速上手
 
@@ -31,8 +69,12 @@ pip install lerobot-tailor
 tailor check /path/to/lerobot/dataset
 tailor check dataset.zip                # zip 归档（自动剥掉包裹层目录）
 tailor check lerobot/unitreeh1_fold_clothes   # HF repo id：meta 预检，不下载全量
-tailor check lerobot/... --full               # 下载全部，跑满 25 条检查
+tailor check lerobot/... --full               # 下载全部数据，运行已启用的检查
 ```
+
+**在当前源码分支预检大目录**，运行 `uv run tailor check /path/to/dataset --metadata-only --json`。
+预检只看元数据。要检查帧和视频，去掉 `--metadata-only`。在慢速共享盘上可加
+`--io-timeout 120`，超时退出码为 124。JSON 的 `scope` 字段记录检查范围和加载的轨迹数。
 
 ```
 ┏━━━━━━━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━━━┓
@@ -59,8 +101,18 @@ ACCEPTED  ·  11 passed, 0 warn, 0 failed  ·  11 skipped (meta-only run)
 
 退出码让它可以直接当 CI 门禁用：**0** 收货 · **1** 拒收 · **2** 不可读（`--fail-on-warn`
 让 WARN 也以 1 退出）。`--json` 输出机器可读结果；`--markdown report.md` 写出可贴
-PR / dataset card 的报告；`--max-episodes N` 对大数据集只抽查 N 个 episode——便利抽样有偏，配上
-`--sample last` 一起用：尾部 episode 是坏数据的常见位置，取前 N 永远看不到。
+PR / dataset card 的报告。检查进度写到 stderr。`--max-episodes N` 最多加载 N 个
+episode 的 Parquet 帧数据，默认从尾部取样（`--sample last`）。全量元数据和视频检查仍会运行。
+使用 `--fail-on-skip` 时，有跳过的检查会以 3 退出。
+`--io-timeout SECONDS` 设置整次检查的时限，包含输入加载，超时以 124 退出。
+
+复查指定轨迹时，可以直接列出编号。下面的命令只对第 0、17、37 条轨迹做深度视频检查，
+仍会检查全局元数据、视频文件和视频流。把缓存放在数据集外，再次运行时可以复用视频测量值。
+修改判定阈值后，Tailor 会用新阈值重新判断。详见 [命令说明](docs/cli.md#check)。
+
+```bash
+tailor check ./dataset --episodes 0,17,37 -p examples/video-review.yaml --cache-dir ./review-cache
+```
 
 ## Filter——Cut（裁剪）工序
 
@@ -182,7 +234,7 @@ tailor check /data/dataset --profile my_requirements.yaml
 · [每条检查的判定逻辑与坏数据复现](docs/checks.md)
 · [全部命令与参数](docs/cli.md)。
 
-## 25 条验收检查
+## 26 条验收检查
 
 | 检查项 | 抓什么问题 |
 | --- | --- |
@@ -194,22 +246,23 @@ tailor check /data/dataset --profile my_requirements.yaml
 | total_frames | 声明的总帧数 ≠ 各 episode 长度之和 |
 | episode_lengths | 长度为零/负数；过短的 episode（会破坏 chunk 采样） |
 | task_indices | task 引用越界；声明的任务数与实际不符 |
-| state_action_dims | state/action 维度与 info.json 声明不符 |
-| nan_inf | state/action 里出现 NaN/Inf |
+| state_action_dims | 已声明的 state 或 action 缺列，或维度与声明不符 |
+| nan_inf | 数值特征列出现 NaN 或无穷大 |
 | timestamps | 时戳非单调；帧间隔偏离 1/fps 超过 10% |
 | stats_recompute | 声明的 stats.json mean/std 与重算值漂移超标 |
 | action_quality | frozen（连续相同 action）；某一 action 维持续钉在声明范围边界；超过 k·σ 的突变跳变 |
 | video_files | 声明的视频流在磁盘上缺失（v2 按每集文件、v3 按分片指针查） |
 | video_streams | 视频不可解码；帧数与 episode 长度不符；分辨率与声明 shape 不符；容器 fps 与声明 fps 不符；头声明时长与可解码内容不符（录制中断）；旋转元数据；隔行扫描流 |
 | video_black | 开头/结尾黑屏——镜头盖没摘、相机没启动（每个文件只解码首尾少量帧） |
-| video_content | **深度扫描，默认关闭**：全解码每个视频，抓冻结帧（双门限：近似重复段 + ≥25% 位级相同）、中段黑屏、镜头遮挡、过曝、持续模糊（相对数据集 baseline 的 Laplacian，排除运动帧）。profile 里写 `video_content: {enabled: true}` 开启 |
-| video_sync | 同一 episode 内多相机 from/to 时间戳漂移（v3.0 元数据级；无硬件同步的相机组） |
+| video_content | **深度扫描，默认关闭**：全解码每个视频，抓冻结帧（双门限：近似重复段 + ≥25% 位级相同）、中段黑屏、镜头遮挡、过曝、持续模糊（相对数据集 baseline 的 Laplacian，排除运动帧）。profile 里写 `video_content: {enabled: true}` 开启。加上 `flicker_enabled: true`，检查整帧周期性明暗变化 |
+| video_sync | 比较 v3 各相机同一条轨迹的片段时长，允许各分片有不同的时间原点 |
 | zero_variance | 永不变化的维度（std < eps）：归一化会除零 |
 | schema_consistency | 跨 episode 的列集/dtype 漂移 |
+| index_column | 核对全局帧编号及 v3 每条轨迹的起止行号 |
 | frame_continuity | 丢帧（行数 vs 声明长度、frame_index 有洞） |
-| training_readiness | episode 短于你的 policy chunk_size/horizon（配置后启用） |
+| training_readiness | 配置后，帧数小于或等于 `chunk_size` 的 episode 验收失败 |
 | portability | symlink（传输即断）、data/ 里的杂散文件、意外的顶层条目 |
-| duplicate_episodes | 跨 episode 的逐字节相同 state/action 轨迹 |
+| duplicate_episodes | 转为 float64 后跨 episode 完全相同的 state/action 轨迹 |
 | splits | 声明的各 split episode 区间重叠（train/eval 泄漏） |
 
 已在真实分发数据集上跨全部三种受支持格式验证——v3.0（921 MB 的
@@ -225,15 +278,13 @@ bug——所有 v2.x 数据集的视频文件被误报缺失（合成 fixture �
 
 ## 性能
 
-每列数据只做一次 numpy 数组转换、全部检查共享（`DatasetSnapshot.col_array`）；
-视频探测走容器元数据（`nb_frames`）+ 线程池并行；连段扫描全部向量化。
-在 15 万帧合成数据集（300 episode × 500 帧）上：checks 阶段 0.79s → 0.22s，
-纯检查计算约 11 倍——端到端倍数更低，因为 PyAV 装载（约 0.16s，每进程一次）
-占了剩余时间的大头。复现：`python scripts/bench.py`。
+在仓库根目录运行 `uv run python scripts/bench.py --dataset /path/to/dataset --repeat 5`。
+脚本只读本地数据，预热一次后报告 5 次耗时的中位数。可分别看加载、验收、两者合计、
+同一目录自比较和血缘查询。计时不含 Python 启动。比较两个版本时，请核对加载的帧数和检查结果。
 
 ## 状态
 
-v0.10.0：25 条验收检查（含视频纵深）、`filter` / `clean` / 血缘台账、
+26 条验收检查（含视频纵深）、`filter` / `clean` / 血缘台账、
 `diff` 与 `datasheet`、`docs/` 下的完整参考文档。路线图按优先级排列：
 
 **验收纵深**——已完成到视频内容扫描（可选的全解码：冻结帧、镜头遮挡、模糊、中段黑屏）。

@@ -12,7 +12,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from typer.main import get_command
 
+from tailor.cli import app
 from tailor.expectations import EXPECTATIONS, run_all
 from tailor.loader import load_snapshot
 from tailor.profile import DEFAULTS, load_profile
@@ -78,10 +80,25 @@ def test_checks_doc_corruptions_exist() -> None:
     assert cited <= known, cited - known
 
 
-def test_cli_doc_flags_match_cli_source() -> None:
+def test_documented_commands_and_flags_match_runtime() -> None:
     md = (DOCS / "cli.md").read_text()
-    src = (ROOT / "src" / "tailor" / "cli.py").read_text()
-    code_flags = set(re.findall(r'"(--[\w-]+)"', src))
-    doc_flags = set(re.findall(r"--[A-Za-z][\w-]*", md))
-    assert code_flags <= doc_flags, f"undocumented: {code_flags - doc_flags}"
-    assert doc_flags <= code_flags, f"invented: {doc_flags - code_flags}"
+    commands = get_command(app).commands
+    assert set(re.findall(r"^tailor (\w+)", md.split("```")[1], re.M)) == commands.keys()
+    sections = re.split(r"^#{2,3} ", md, flags=re.M)
+    flags = set()
+    for name, cmd in commands.items():
+        opts = {o for p in cmd.params for o in p.opts if o.startswith("--")}
+        flags.update(opts)
+        if opts:
+            section = next(s for s in sections if s.startswith(name + "\n"))
+            assert opts <= set(re.findall(r"--[\w-]+", section)), name
+    assert set(re.findall(r"--[A-Za-z][\w-]*", md)) == flags
+    for readme, unit in (("README.md", "commands"), ("README.zh-CN.md", "个命令")):
+        assert f"{len(commands)} {unit}" in (ROOT / readme).read_text()
+
+
+@pytest.mark.parametrize("doc", ["README.md", "README.zh-CN.md"])
+def test_readme_includes_all_checks(doc: str) -> None:
+    md = (ROOT / doc).read_text()
+    missing = [name for name in EXPECTATIONS if f"| {name} |" not in md]
+    assert not missing

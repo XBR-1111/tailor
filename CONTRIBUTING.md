@@ -14,9 +14,11 @@ uv run pytest
 `uv sync` installs the dev group (ruff, pytest, mypy, coverage). Use
 `uv run <cmd>` for everything so the project environment is always used.
 
-The acceptance suite has **no lerobot dependency** — `tailor check` runs on
-pyarrow/pandas/PyAV alone. Only `tailor filter` needs it:
-`uv run --with 'lerobot[dataset]' tailor filter ...`.
+The acceptance suite runs with the default dependencies. Use
+`uv sync --locked --extra lerobot` for episode deletion, including
+filtering done by `tailor run --apply`. Keep both READMEs and the
+[command reference](docs/cli.md) aligned with the CLI. Tests compare the
+command index and each command's long options against Typer at runtime.
 
 ## Making changes
 
@@ -30,7 +32,7 @@ pyarrow/pandas/PyAV alone. Only `tailor filter` needs it:
 uv run ruff check .          # lint
 uv run ruff format .         # format
 uv run mypy src              # types
-uv run pytest --cov=tailor   # tests + coverage floor (75%)
+uv run pytest --cov=tailor   # tests + coverage floor (81%)
 ```
 
 4. Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:` …).
@@ -51,8 +53,8 @@ uv run pytest --cov=tailor   # tests + coverage floor (75%)
 
 ## Releasing
 
-**Not every push is a release.** `release.yml` publishes only on tag push;
-ordinary pushes run CI and stop there. Most merges should carry no tag.
+CI runs on pull requests and pushes to `main`. A feature branch push alone
+does not trigger it. The release workflow publishes on `v*` tag pushes only.
 
 When a release is warranted, the bump follows SemVer strictly — no judgement
 calls at tag time:
@@ -79,3 +81,5 @@ Release checklist (in order, before tagging):
    If they do, split the tag or defer the MINOR items to Unreleased.
 2. Confirm the section heading version matches `pyproject.toml`.
 3. Confirm tests/lint/mypy are green on the commit being tagged.
+
+See [local performance measurements](docs/performance.md) for the measurement conditions and results.

@@ -1,22 +1,11 @@
-"""Version-to-version dataset diff: what changed between two deliveries.
-
-Compares meta-level artifacts only (info.json, episodes metadata, stats.json,
-video shard pointers and file sizes) — no parquet parsing, no decoding — so a
-diff stays inside the same seconds-scale budget as check.
-
-Two deliveries of "the same" dataset differ in ways that matter downstream:
-an episode silently dropped, a feature renamed, a video shard re-encoded,
-normalization statistics drifting. The exit code answers "did anything
-change": 0 = identical, 1 = differences found.
-"""
+"""Compare metadata, statistics, video pointers and sizes without decoding frames."""
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
-from tailor.loader import load_snapshot
+from tailor.loader import load_snapshot, read_json_object
 
 # stats drift beyond this relative change is reported (mean/std are the
 # numbers a training config inherits; silent drift breaks comparability)
@@ -42,110 +31,73 @@ class DiffReport:
     stats_changed: list[str] = field(default_factory=list)
 
     def has_differences(self) -> bool:
-        return bool(
-            self.structural
-            or self.features
-            or self.episodes_added
-            or self.episodes_removed
-            or self.length_changed
-            or self.video_repointed
-            or self.video_resized
-            or self.stats_changed
-        )
+        return any(isinstance(items, list) and items for items in vars(self).values())
 
 
-def _summarize(root: Path) -> dict:
-    """Meta-level facts of one version, without touching data files."""
-    snap = load_snapshot(root)
-    info = snap.info or {}
-    return {
-        "snap": snap,
-        "info": info,
-        "episodes": {ep.get("episode_index", -1): ep for ep in (snap.episodes or [])},
-        "root": root,
-    }
-
-
-def _diff_structural(old: dict, new: dict, out: DiffReport) -> None:
-    oi, ni = old["info"], new["info"]
-    for key in ("codebase_version", "fps", "total_episodes", "total_frames", "total_tasks"):
-        if oi.get(key) != ni.get(key):
-            out.structural.append(f"{key}: {oi.get(key)!r} → {ni.get(key)!r}")
-    if (oi.get("splits") or {}) != (ni.get("splits") or {}):
-        out.structural.append(f"splits: {oi.get('splits')!r} → {ni.get('splits')!r}")
-
-
-def _diff_features(old: dict, new: dict, out: DiffReport) -> None:
-    of = old["info"].get("features") or {}
-    nf = new["info"].get("features") or {}
-    for key in sorted(set(of) | set(nf)):
+def _diff_metadata(old: dict, new: dict, out: DiffReport) -> None:
+    for key in (
+        "codebase_version",
+        "fps",
+        "total_episodes",
+        "total_frames",
+        "total_tasks",
+        "splits",
+    ):
+        a, b = old.get(key), new.get(key)
+        if a != b and (key != "splits" or a or b):
+            out.structural.append(f"{key}: {a!r} → {b!r}")
+    of, nf = old.get("features") or {}, new.get("features") or {}
+    for key in sorted(of.keys() | nf.keys()):
         if key not in nf:
             out.features.append(f"{key}: removed")
         elif key not in of:
             out.features.append(f"{key}: added")
         else:
             for attr in ("dtype", "shape", "fps"):
-                if of[key].get(attr) != nf[key].get(attr):
-                    out.features.append(
-                        f"{key}.{attr}: {of[key].get(attr)!r} → {nf[key].get(attr)!r}"
-                    )
+                a, b = of[key].get(attr), nf[key].get(attr)
+                if a != b:
+                    out.features.append(f"{key}.{attr}: {a!r} → {b!r}")
 
 
-def _diff_episodes(old: dict, new: dict, out: DiffReport) -> None:
-    oe, ne = old["episodes"], new["episodes"]
+def _diff_episodes(oe: dict, ne: dict, out: DiffReport) -> None:
     out.episodes_added = sorted(set(ne) - set(oe))
     out.episodes_removed = sorted(set(oe) - set(ne))
-    for idx in sorted(set(oe) & set(ne)):
-        ol, nl = oe[idx].get("length"), ne[idx].get("length")
+    for idx in sorted(oe.keys() & ne.keys()):
+        old, new = oe[idx], ne[idx]
+        ol, nl = old.get("length"), new.get("length")
         if ol != nl:
             out.length_changed.append(f"ep {idx}: length {ol} → {nl}")
-        for key in set(oe[idx]) & set(ne[idx]):
-            if not key.startswith("videos/"):
-                continue
-            if oe[idx][key] != ne[idx][key]:
-                out.video_repointed.append(f"ep {idx} {key}: {oe[idx][key]} → {ne[idx][key]}")
+        for key in sorted(old.keys() | new.keys()):
+            if key.startswith("videos/") and (
+                key not in old or key not in new or old[key] != new[key]
+            ):
+                a, b = old.get(key, "missing"), new.get(key, "missing")
+                out.video_repointed.append(f"ep {idx} {key}: {a} → {b}")
 
 
-def _video_files(snap: Any) -> dict[tuple[str, str], Path]:
-    """Every video file on disk, keyed by (video_key, relative path).
-
-    Layout differs by version: v3 puts the key first (videos/{key}/chunk-…),
-    v2 lets the chunk wrap it (videos/chunk-…/{key}/…). The key is whichever
-    path segment is neither 'chunk-*' nor a file.
-    """
-    root = getattr(snap, "root", None)
-    if root is None or not (Path(root) / "videos").is_dir():
-        return {}
-    out: dict[tuple[str, str], Path] = {}
-    for path in (Path(root) / "videos").rglob("*.mp4"):
-        rel = str(path.relative_to(Path(root) / "videos"))
-        parts = rel.split("/")
-        key = next((p for p in parts[:-1] if not p.startswith("chunk-")), "")
-        out[(key, rel)] = path
+def _video_files(root: Path) -> dict[tuple[str, str], Path]:
+    videos = root / "videos"
+    out = {}
+    for path in videos.rglob("*.mp4"):
+        rel = path.relative_to(videos)
+        camera = next((p for p in rel.parts[:-1] if not p.startswith("chunk-")), "")
+        out[camera, str(rel)] = path
     return out
 
 
-def _diff_video_sizes(old: dict, new: dict, out: DiffReport) -> None:
-    of, nf = _video_files(old["snap"]), _video_files(new["snap"])
+def _diff_video_sizes(old: Path, new: Path, out: DiffReport) -> None:
+    of, nf = _video_files(old), _video_files(new)
+    for key in sorted(set(of) ^ set(nf)):
+        change = "added" if key in nf else "removed"
+        out.video_resized.append(f"{key[1]}: {change}")
     for key in sorted(set(of) & set(nf)):
         so, sn = of[key].stat().st_size, nf[key].stat().st_size
-        if so and abs(sn - so) / so > VIDEO_SIZE_TOL:
+        if abs(sn - so) > so * VIDEO_SIZE_TOL:
             out.video_resized.append(f"{key[1]}: {so} → {sn} bytes")
 
 
-def _diff_stats(old: dict, new: dict, out: DiffReport) -> None:
-    import json
-
-    def load(path: Path) -> dict | None:
-        p = path / "meta" / "stats.json"
-        if not p.is_file():
-            return None
-        try:
-            return json.loads(p.read_text())
-        except json.JSONDecodeError:
-            return None
-
-    os_, ns_ = load(old["root"]), load(new["root"])
+def _diff_stats(old: Path, new: Path, out: DiffReport) -> None:
+    os_, ns_ = (read_json_object(x / "meta" / "stats.json") for x in (old, new))
     if os_ is None and ns_ is None:
         return
     if os_ is None or ns_ is None:
@@ -173,23 +125,32 @@ def _diff_stats(old: dict, new: dict, out: DiffReport) -> None:
             if old_values.shape != new_values.shape:
                 out.stats_changed.append(f"{col}.{stat}: shape changed")
                 continue
-            for index in np.ndindex(old_values.shape):
-                a, b = float(old_values[index]), float(new_values[index])
-                scale = max(abs(a), 1e-9)
-                if abs(b - a) / scale > STATS_DRIFT_TOL:
-                    coordinates = ",".join(str(i) for i in index)
-                    out.stats_changed.append(f"{col}.{stat}[{coordinates}]: {a:.4g} → {b:.4g}")
+            # Scan all dimensions in NumPy. Only format coordinates for actual drift.
+            with np.errstate(invalid="ignore", over="ignore"):
+                drift = np.abs(new_values - old_values) / np.maximum(np.abs(old_values), 1e-9)
+            for coords in np.argwhere(drift > STATS_DRIFT_TOL):
+                index = tuple(coords)
+                a, b = old_values[index], new_values[index]
+                coordinates = ",".join(map(str, coords))
+                out.stats_changed.append(f"{col}.{stat}[{coordinates}]: {a:.4g} → {b:.4g}")
 
 
 def diff_datasets(old_root: Path, new_root: Path) -> DiffReport:
     """Compare two dataset versions at meta level; no data files are parsed."""
     out = DiffReport(old_root=str(old_root), new_root=str(new_root))
-    old, new = _summarize(old_root), _summarize(new_root)
-    _diff_structural(old, new, out)
-    _diff_features(old, new, out)
-    _diff_episodes(old, new, out)
-    _diff_video_sizes(old, new, out)
-    _diff_stats(old, new, out)
+
+    def metadata(root: Path) -> tuple[dict, dict]:
+        snap = load_snapshot(root, metadata_only=True)
+        if not snap.readable:
+            raise ValueError(f"dataset unreadable: {root}")
+        return snap.info or {}, {ep.get("episode_index", -1): ep for ep in snap.episodes or ()}
+
+    old, oe = metadata(old_root)
+    new, ne = metadata(new_root)
+    _diff_metadata(old, new, out)
+    _diff_episodes(oe, ne, out)
+    _diff_video_sizes(old_root, new_root, out)
+    _diff_stats(old_root, new_root, out)
     return out
 
 

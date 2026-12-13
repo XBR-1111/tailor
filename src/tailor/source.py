@@ -1,30 +1,15 @@
-"""Input resolution: local path, zip archive, or Hugging Face repo id.
-
-Everything lands as a local directory, then the existing loader runs
-unchanged. Remote mode pulls only ``meta/*`` by default (a fast pre-check
-against the metadata-level checks); ``--full`` snapshots the whole repo.
-"""
+"""Resolve local directories, archives and Hugging Face dataset revisions."""
 
 import re
 import shutil
 import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
-
-_REPO_ID_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_/")
 
 
 def looks_like_repo_id(value: str) -> bool:
-    """'org/name' shape that is not an existing local path.
-
-    A single '/' with sane characters, and the path does not exist locally —
-    existing paths always win so a local dir named like a repo id keeps working.
-    """
-    if value.count("/") != 1:
-        return False
-    if not set(value) <= _REPO_ID_CHARS:
-        return False
-    org, name = value.split("/")
-    return bool(org) and bool(name) and not Path(value).exists()
+    return bool(re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+", value)) and not Path(value).exists()
 
 
 def unpack_zip(zip_path: Path, dest: Path) -> Path:
@@ -50,12 +35,7 @@ def _peel_wrapper(root: Path) -> Path:
 def download_repo(
     repo_id: str, dest: Path, full: bool = False, revision: str | None = None
 ) -> Path:
-    """Snapshot a HF dataset repo. Meta-only by default, whole repo with full=True.
-
-    revision follows the HF `repo@ref` convention: LeRobot datasets keep each
-    format version on its own ref (v2.1 / v3.0 tags, main = latest), so
-    checking an older format means checking that ref.
-    """
+    """Download metadata or a full snapshot at the requested Hub revision."""
     from huggingface_hub import HfApi, snapshot_download
 
     # Resolve movable refs once and materialize each commit in its own local
@@ -78,13 +58,7 @@ def download_repo(
 
 
 def resolve_input(value: str, download_dir: Path | None = None, full: bool = False) -> Path:
-    """Map a CLI argument to a local dataset directory.
-
-    'org/name@ref' addresses a specific ref of an HF dataset (a branch or a
-    tag — LeRobot datasets tag each format version, e.g. lerobot/pusht@v2.1).
-    The ref is stripped before the local-path check so a directory literally
-    named 'a@b' still resolves locally first.
-    """
+    """Prefer existing paths (including literal @) over Hub org/name@ref syntax."""
     # local paths win BEFORE '@' splitting: a cache dir literally named
     # 'repo__name@v2.1' (tailor's own cache slug) is a path, not a ref spec
     raw_path = Path(value)
@@ -105,3 +79,24 @@ def resolve_input(value: str, download_dir: Path | None = None, full: bool = Fal
         dest = base / slug
         return download_repo(repo_id, dest, full=full, revision=used_ref)
     raise FileNotFoundError(f"not a local path, zip, or 'org/name[@ref]' repo id: {value}")
+
+
+@contextmanager
+def stage_dataset(
+    source: Path, target: Path, writer: Callable[[Path], None] | None = None
+) -> Iterator[Path]:
+    """Keep the copy private until the caller explicitly publishes a verified result."""
+    if target.resolve().is_relative_to(source):
+        raise ValueError("output must be outside the source dataset")
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(f"output already exists: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".tailor-stage-", dir=target.parent) as temp:
+        staged = Path(temp) / "dataset"
+        if writer:
+            writer(staged)
+        else:
+            shutil.copytree(source, staged, symlinks=True, ignore=shutil.ignore_patterns(".cache"))
+        if staged.is_symlink() or any(p.is_symlink() for p in staged.rglob("*")):
+            raise ValueError("refusing to modify a staged dataset with symbolic links")
+        yield staged

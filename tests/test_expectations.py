@@ -1,7 +1,6 @@
 """Acceptance-suite tests: a clean synthetic fixture passes, each corruption is caught."""
 
-import subprocess
-import sys
+import runpy
 from pathlib import Path
 
 import pandas as pd
@@ -20,13 +19,11 @@ def make_fixture(
     tmp_path: Path, corrupt: str | None = None, fmt: str = "v2.1", frames: int | None = None
 ) -> Path:
     out = tmp_path / f"ds_{fmt}_{corrupt or 'clean'}_f{frames or 20}"
-    subprocess.run(
-        [sys.executable, str(MAKE_FIXTURE), str(out), "--format", fmt]
-        + (["--corrupt", corrupt] if corrupt else [])
-        + (["--frames", str(frames)] if frames else []),
-        check=True,
-        capture_output=True,
-    )
+    # Isolate the generator's scale globals without starting Python and importing
+    # pandas, Arrow and PyAV in a new interpreter for every test.
+    fixture = runpy.run_path(str(MAKE_FIXTURE))
+    fixture["set_scale"](3, frames or 20)
+    fixture["generate"](out, fmt, corrupt)
     return out
 
 
@@ -171,6 +168,7 @@ def test_clean_fixture_is_accepted_both_formats(tmp_path: Path, fmt: str) -> Non
     "corrupt,expect_name",
     [
         ("nan", "nan_inf"),
+        ("state-dims", "state_action_dims"),
         ("missing-file", "episode_files"),
         ("frame-mismatch", "total_frames"),
         ("bad-version", "codebase_version"),
@@ -431,10 +429,52 @@ def test_nan_inf_covers_extra_numeric_columns(tmp_path: Path) -> None:
     df["observation.elbow_pos"] = np.linspace(0.0, 1.0, len(df))
     df["observation.language"] = pd.Series(["grab the cup"] * len(df), dtype=object)
     df.loc[df.index[3], "observation.elbow_pos"] = np.nan
+    df["observation.ragged"] = [np.zeros(2)] * len(df)
+    df.at[df.index[0], "observation.ragged"] = np.array([np.inf])
+    df.at[df.index[1], "observation.ragged"] = pd.NA
     snap.frames[idx] = df
     r = check_nan_inf(snap)
     assert r.status == Status.FAIL, r.message
-    assert any("elbow_pos" in str(b) for b in r.details.get("bad", []))
+    assert r.details["bad"] == [(idx, "observation.elbow_pos", 1), (idx, "observation.ragged", 2)]
+
+
+@pytest.mark.parametrize("fmt", ["v2.1", "v3.0"])
+def test_nan_inf_checks_declared_features_with_custom_names(tmp_path: Path, fmt: str) -> None:
+    from tailor.expectations import check_nan_inf
+
+    snap = load_snapshot(make_fixture(tmp_path, "extra-feature-nan-inf", fmt=fmt))
+    frames = snap.frames[1]
+    frames.loc[frames.index[0], "timestamp"] = float("nan")
+    result = check_nan_inf(snap)
+    assert result.status == Status.FAIL
+    assert result.details["bad"] == [(1, "eef.grip_force", 1), (1, "eef.pose", 1)]
+    assert result.details["episodes"] == [1]
+
+
+@pytest.mark.parametrize("fmt", ["v2.1", "v3.0"])
+def test_state_action_dims_only_requires_declared_columns(tmp_path: Path, fmt: str) -> None:
+    from tailor.expectations import check_state_action_dims
+
+    snap = load_snapshot(make_fixture(tmp_path, fmt=fmt))
+    assert snap.info is not None
+    for frame in snap.frames.values():
+        frame.drop(columns=["action"], inplace=True)
+    missing = check_state_action_dims(snap)
+    assert missing.status == Status.FAIL
+    assert missing.details["problems"] == [
+        (idx, "action", "column missing") for idx in sorted(snap.frames)
+    ]
+
+    features = snap.info["features"]
+    del features["action"]
+    assert check_state_action_dims(snap).status == Status.PASS
+
+    # Retain shape validation for data using the legacy state declaration.
+    features["state"] = features.pop("observation.state")
+    features["state"]["shape"] = [7]
+    assert check_state_action_dims(snap).status == Status.FAIL
+    del features["state"]
+    assert check_state_action_dims(snap).status == Status.SKIP
 
 
 def test_frozen_position_classes_and_ignore(tmp_path: Path) -> None:
@@ -566,3 +606,31 @@ def test_multi_task_v3_loads_and_checks_run(tmp_path: Path) -> None:
     assert snap.episodes is not None and len(snap.episodes) == 3
     st = {r.name: r.status for r in run_all(snap)}
     assert "frame_continuity" in st  # the suite ran end-to-end
+
+
+@pytest.mark.parametrize("fmt", ["v2.1", "v3.0"])
+def test_video_flicker_warns_only_for_affected_episode(tmp_path: Path, fmt: str) -> None:
+    from tailor.expectations import check_video_content
+    from tailor.profile import parse_profile
+
+    ds = make_fixture(tmp_path, "video-flicker", fmt=fmt)
+    snap = load_snapshot(ds)
+    assert check_video_content(snap, {"enabled": True}).status == Status.PASS
+    profile = parse_profile(
+        {"checks": {"video_content": {"enabled": True, "flicker_enabled": True}}}
+    )
+    result = next(r for r in run_all(snap, profile) if r.name == "video_content")
+    assert result.status == Status.WARN
+    assert result.details["flicker_count"] == 1
+    hit = result.details["flicker"][0]
+    assert hit["camera"] == "observation.images.top"
+    assert hit["episode"] == 1
+    assert hit["start_s"] == pytest.approx(0.0)
+    assert hit["end_s"] == pytest.approx(1.9)
+    assert hit["frequency_hz"] == pytest.approx(10 / 3, abs=0.15)
+
+    first_only = load_snapshot(ds, max_episodes=1, sample="first")
+    clean = check_video_content(first_only, profile["video_content"])
+    assert clean.status == Status.PASS
+    assert clean.details["flicker_segments_scanned"] == 1
+    assert clean.details["flicker_count"] == 0

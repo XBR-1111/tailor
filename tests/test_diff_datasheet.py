@@ -7,15 +7,7 @@ from pathlib import Path
 
 from tailor.diff import diff_datasets, render_diff
 from tailor.loader import load_snapshot
-
-
-def make_fixture(tmp_path: Path, corrupt: str | None = None, fmt: str = "v2.1") -> Path:
-    out = tmp_path / f"ds_{fmt}_{corrupt or 'clean'}"
-    cmd = [sys.executable, "scripts/make_fixture.py", str(out), "--format", fmt]
-    if corrupt:
-        cmd += ["--corrupt", corrupt]
-    subprocess.run(cmd, check=True, capture_output=True)
-    return out
+from test_expectations import make_fixture
 
 
 def test_diff_identical_versions_report_nothing(tmp_path: Path) -> None:

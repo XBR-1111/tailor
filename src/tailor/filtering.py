@@ -1,9 +1,4 @@
-"""Episode-level filtering rules (the Cut stage).
-
-Pure functions only: rules + a snapshot (and optionally check results) -> a
-drop set with per-episode reasons. The actual dataset rewrite lives in the CLI
-layer behind the [lerobot] extra so the acceptance core stays dependency-free.
-"""
+"""Evaluate all drop rules before choosing the surviving copy of each trajectory."""
 
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -59,8 +54,7 @@ class FilterPlan:
 
 
 def parse_episode_list(spec: str) -> set[int]:
-    """'3,17,23' -> {3,17,23}; raises ValueError on junk (negatives included:
-    episode indices start at 0, a negative is always a typo)."""
+    """Parse comma-separated, nonnegative episode indices."""
     out = set()
     for part in spec.replace(" ", "").split(","):
         if not part:
@@ -98,8 +92,7 @@ def collect_drops(
         for ep in episodes:
             if ep.get("length", 0) < min_length:
                 _drop(
-                    ep["episode_index"],
-                    f"length {ep.get('length', 0)} < min-length {min_length}",
+                    ep["episode_index"], f"length {ep.get('length', 0)} < min-length {min_length}"
                 )
     duplicate_status = None
     if from_check is not None:
@@ -114,20 +107,13 @@ def collect_drops(
                 if type(idx) is int and idx in decision.keep:
                     _drop(idx, f"{r.name} ({r.status.value})")
     if dedupe or duplicate_status is not None:
-        # Keep the first eligible member after the other rules. Keeping the
-        # original group's first member could remove every valid copy.
-        seen: dict[str, int] = {}
-        for idx in sorted((decision.keep & snap.frames.keys()) - decision.drop.keys()):
-            digest = snap.trajectory_digest(idx)
-            if digest is None:
-                continue
-            if digest not in seen:
-                seen[digest] = idx
-                continue
-            if dedupe:
-                _drop(idx, f"duplicate of episode {seen[digest]}")
-            if duplicate_status is not None:
-                _drop(idx, f"duplicate_episodes ({duplicate_status.value})")
+        eligible = (decision.keep & snap.frames.keys()) - decision.drop.keys()
+        for first, *copies in snap.duplicate_groups(eligible):
+            for idx in copies:
+                if dedupe:
+                    _drop(idx, f"duplicate of episode {first}")
+                if duplicate_status is not None:
+                    _drop(idx, f"duplicate_episodes ({duplicate_status.value})")
     decision.keep -= set(decision.drop)
     return decision
 

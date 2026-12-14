@@ -22,6 +22,9 @@ All notable changes to this project are documented here. The format follows
 - Staged v3 recipe repairs and H.264 re-encoding with frame timestamp verification.
 - Local `check --metadata-only` preflight and JSON scope with episode counts.
 - Repeatable local benchmarks with `scripts/bench.py --dataset PATH`.
+- `video_streams` checks that the container presents its first frame no later
+  than the earliest episode `from_timestamp` (0 in v2), within `start_time_tol`:
+  an mp4 edit list offset shifts every frame against the action and state data.
 
 ### Changed
 - `inspect` seeks across sparse sample gaps and reads small Parquet groups

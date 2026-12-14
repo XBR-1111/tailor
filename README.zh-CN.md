@@ -252,7 +252,7 @@ tailor check /data/dataset --profile my_requirements.yaml
 | stats_recompute | 声明的 stats.json mean/std 与重算值漂移超标 |
 | action_quality | frozen（连续相同 action）；某一 action 维持续钉在声明范围边界；超过 k·σ 的突变跳变 |
 | video_files | 声明的视频流在磁盘上缺失（v2 按每集文件、v3 按分片指针查） |
-| video_streams | 视频不可解码；帧数与 episode 长度不符；分辨率与声明 shape 不符；容器 fps 与声明 fps 不符；头声明时长与可解码内容不符（录制中断）；旋转元数据；隔行扫描流 |
+| video_streams | 视频不可解码；帧数与 episode 长度不符；分辨率与声明 shape 不符；容器 fps 与声明 fps 不符；头声明时长与可解码内容不符（录制中断）；首帧晚于 episode 声明起点（mp4 edit list 偏移）；旋转元数据；隔行扫描流 |
 | video_black | 开头/结尾黑屏——镜头盖没摘、相机没启动（每个文件只解码首尾少量帧） |
 | video_content | **深度扫描，默认关闭**：全解码每个视频，抓冻结帧（双门限：近似重复段 + ≥25% 位级相同）、中段黑屏、镜头遮挡、过曝、持续模糊（相对数据集 baseline 的 Laplacian，排除运动帧）。profile 里写 `video_content: {enabled: true}` 开启。加上 `flicker_enabled: true`，检查整帧周期性明暗变化 |
 | video_sync | 比较 v3 各相机同一条轨迹的片段时长，允许各分片有不同的时间原点 |

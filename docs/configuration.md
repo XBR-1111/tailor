@@ -87,6 +87,7 @@ Only the checks below have tunable parameters. The other checks accept
 | `video_streams` | `frame_tolerance` | `1` | allowed frame-count difference vs episode length | leave at 1 unless your encoder drops boundary frames |
 | `video_streams` | `fps_rel_tol` | `0.05` | container fps vs declared fps, relative tolerance | fixed for well-formed files; loosen only for exotic containers |
 | `video_streams` | `duration_tol` | `0.02` | header duration vs decodable content, relative tolerance | truncated-recording detection; raise if your muxer writes pessimistic durations |
+| `video_streams` | `start_time_tol` | `0.05` | seconds the first frame may be presented after the earliest episode `from_timestamp` (0 in v2) | about 1–2 frames at 30 fps; an mp4 edit list offset of a few frames already breaks timestamp-based readers, so tighten rather than loosen |
 | `video_black` | `head_frames` | `24` | frames inspected at each file head | scale with fps (24 at 30 fps ≈ 0.8 s) |
 | `video_black` | `tail_frames` | `24` | frames inspected at each file tail | same as above |
 | `video_black` | `dark_share` | `0.9` | share of dark frames that makes an edge "black" | raise to 0.95 if your scenes are dim |

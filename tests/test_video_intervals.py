@@ -270,3 +270,48 @@ def test_video_scans_report_directory_io_error(
             assert "unable to verify video storage" in result.message
             assert "simulated read failure" in result.message
             assert "missing" not in result.details
+
+
+@pytest.fixture(scope="module")
+def start_offset_dataset(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _make_video_dataset(
+        tmp_path_factory.mktemp("start-offset"), "--corrupt", "video-start-offset"
+    )
+
+
+def test_first_frame_after_declared_start_fails_with_episode_attribution(
+    start_offset_dataset: Path,
+) -> None:
+    """An mp4 edit list presents frame 0 at 0.6 s while the episode metadata
+    still addresses it at 0 s; readers then lag every frame or raise."""
+    snap = load_snapshot(start_offset_dataset)
+
+    result = check_video_streams(snap)
+
+    assert result.status == Status.FAIL
+    assert "first frame at 0.6s but episode timestamps start at 0s" in result.details["problems"][0]
+    offset = result.details["start_offset"][0]
+    assert offset["stream_start_s"] == pytest.approx(0.6)
+    assert offset["declared_start_s"] == 0.0
+    assert offset["episodes"] == result.details["episodes"] == [0, 1, 2]
+    decision = collect_drops(snap, from_check=[result])
+    assert decision.drop == {idx: ["video_streams (FAIL)"] for idx in (0, 1, 2)}
+
+
+def test_declared_start_matching_the_stream_passes(start_offset_dataset: Path) -> None:
+    """A writer that folds the offset into from_timestamp is consistent: the
+    metadata addresses the first frame where the container presents it."""
+    snap = load_snapshot(start_offset_dataset)
+    for episode in snap.episodes:
+        episode[VIDEO_START] += 0.6
+        episode[VIDEO_END] += 0.6
+
+    result = check_video_streams(snap)
+
+    assert result.status == Status.PASS
+    assert "start_offset" not in result.details
+
+
+def test_start_time_tolerance_is_configurable(start_offset_dataset: Path) -> None:
+    snap = load_snapshot(start_offset_dataset)
+    assert check_video_streams(snap, {"start_time_tol": 1.0}).status == Status.PASS

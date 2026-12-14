@@ -133,18 +133,23 @@ within each shard. Gaps inside a shared shard only WARN — deleting
 episodes legally leaves unreferenced spans. Reproduce: `--corrupt orphan-shard`.
 Reproduce: `--corrupt missing-video`.
 
-**`video_streams`** — five container-level sub-checks, one row each finding:
+**`video_streams`** — six container-level sub-checks, one row each finding:
 
 | sub-check | catches | reproduce |
 | --- | --- | --- |
 | decodability | file opens, stream present | truncate the file by hand |
 | frame count | frame count matches the episode length in v2; v3 requires at least as many frames as the referenced episodes need (within `frame_tolerance`) because a shard may retain deleted footage | `--corrupt video-mismatch` (short by 5) |
+| start time | the first frame is presented no later than `start_time_tol` after the earliest episode `from_timestamp` (after 0 in v2) — an mp4 edit list that presents frame 0 at 0.6 s shifts every frame against the action and state columns, and the official LeRobot reader raises on its 1e-4 s tolerance | `--corrupt video-start-offset` (0.6 s) |
 | resolution | stream size vs declared feature shape | re-encode at another resolution |
 | container fps | stream rate vs declared fps (± `fps_rel_tol`) | `--corrupt video-fps` (5 vs declared 10) |
 | duration | header duration vs decodable content (± `duration_tol`) — truncated recordings | truncate by hand |
 
 For v3, the episode span must start before the end of the referenced stream.
 Its end can exceed the stream duration by at most `frame_tolerance` frames.
+A stream that starts *earlier* than the declared window passes: deleted leading
+episodes leave the same signature, and only the metadata knows which it is.
+Findings name every episode the file serves, so `filter --from-check` can
+remove them; re-muxing the container is the repair that keeps the footage.
 
 Rotation metadata and interlaced streams are also flagged: rotated drones or
 sideways-mounted cameras produce datasets that train but never converge on.

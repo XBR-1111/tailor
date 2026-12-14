@@ -28,8 +28,10 @@ if TYPE_CHECKING:
 Expectation = Callable[[DatasetSnapshot, dict], CheckResult]
 
 
-# frames, width, height, fps, duration_s, interlaced, rotation_deg
-ProbeResult = tuple[int, int, int, float | None, float | None, bool | None, float | None]
+# frames, width, height, fps, duration_s, interlaced, rotation_deg, start_s
+ProbeResult = tuple[
+    int, int, int, float | None, float | None, bool | None, float | None, float | None
+]
 
 # black-edge thresholds: grey level counts as dark below 24/255; a frame is
 # "black" when ≥98% of its pixels are dark (compression noise keeps a few alive)
@@ -615,6 +617,13 @@ def _stream_duration_s(
     return None
 
 
+def _stream_start_s(stream: "av.VideoStream") -> float | None:
+    """Presentation time of the first frame on the container's own timeline."""
+    if stream.start_time is None or not stream.time_base:
+        return None
+    return float(stream.start_time * stream.time_base)
+
+
 def _rotation_degrees(stream: "av.VideoStream") -> float | None:
     """Read display rotation from side data or legacy metadata, if present."""
     side = getattr(stream, "side_data", None) or {}
@@ -882,28 +891,62 @@ def check_video_streams(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
             duration = _stream_duration_s(stream, container)
             interlaced = _interlaced(stream)
             rotation = _rotation_degrees(stream)
-        return frames, w, h, fps, duration, interlaced, rotation
+            start = _stream_start_s(stream)
+        return frames, w, h, fps, duration, interlaced, rotation, start
 
     problems: list[str] = []
     outside: list[dict] = []
+    misaligned: list[dict] = []
     try:
         jobs = list(_probes(snap, keys, _probe))
     except OSError as exc:
         return _video_storage_failure("video_streams", exc)
     for key, label, _path, episodes, result in jobs:
         expected = sum(ep.get("length", 0) for ep in episodes)
+        file_episodes = sorted(_episode_ids(ep.get("episode_index") for ep in episodes))
+        # Episode timestamps address the container's own timeline: a v2 file
+        # is one episode from frame 0; a v3 shard carries declared windows.
+        starts = [span[0] for ep in episodes if (span := _video_span(ep, key)) is not None]
+        declared_start: float | None = min(starts) if (snap.v3 and starts) else None
         if not snap.v3:
+            declared_start = 0.0
             episodes = []
         feature = snap.info["features"][key]
         shape = feature.get("shape", [])
         if isinstance(result, Exception):
             problems.append(f"{key}: {label} video undecodable")
             continue
-        frames, w, h, fps, duration, interlaced, rotation = result
+        frames, w, h, fps, duration, interlaced, rotation, start = result
         # v3 shards can retain the frames of deleted episodes, so a surplus is legal.
         if frames + tolerance < expected or (not episodes and frames - expected > tolerance):
             problems.append(f"{key} {label}: {frames} frames vs {expected} episode frames")
-        timeline_end = duration if duration and duration > 0 else (frames / fps if fps else None)
+        # The timeline is absolute: a stream may start after zero (mp4 edit list).
+        base = start or 0.0
+        length = duration if duration and duration > 0 else (frames / fps if fps else None)
+        timeline_end = None if length is None else base + length
+        # Frame k of an episode sits at from_timestamp + k/fps on the reader's
+        # clock. When the container presents its first frame later than that,
+        # every frame lags the action and state data (or the official reader
+        # raises on its 1e-4 s tolerance). A stream starting earlier is legal:
+        # deleted leading episodes leave the same signature.
+        if (
+            start is not None
+            and declared_start is not None
+            and start - declared_start > cfg["start_time_tol"]
+        ):
+            problems.append(
+                f"{key} {label}: first frame at {start:g}s but episode timestamps "
+                f"start at {declared_start:g}s"
+            )
+            misaligned.append(
+                {
+                    "camera": key,
+                    "video": str(_path.relative_to(snap.root)),
+                    "stream_start_s": start,
+                    "declared_start_s": declared_start,
+                    "episodes": file_episodes,
+                }
+            )
         # End tolerance never excuses a segment starting beyond the stream.
         slack = (tolerance / fps if fps else 0.0) + 1e-6
         for ep in episodes:
@@ -958,9 +1001,16 @@ def check_video_streams(snap: DatasetSnapshot, cfg: dict | None = None) -> Check
             problems.append(f"{key} {label}: interlaced stream (loaders assume progressive)")
     if problems:
         details: dict[str, Any] = {"problems": problems[:10]}
-        # A container-wide error alone cannot identify which episodes to remove.
+        # A container-wide error alone cannot identify which episodes to remove,
+        # but an overrunning or time-shifted file implicates every episode it serves.
+        hit = {item["episode"] for item in outside}
+        for item in misaligned:
+            hit.update(item["episodes"])
+        if hit:
+            details["episodes"] = sorted(hit)
+        if misaligned:
+            details["start_offset"] = misaligned
         if outside:
-            details["episodes"] = sorted({item["episode"] for item in outside})
             details["outside_video"] = outside
         return _fail("video_streams", f"{len(problems)} stream problem(s)", **details)
     return _ok("video_streams", f"{len(keys)} stream(s) probed")

@@ -179,6 +179,7 @@ def test_clean_fixture_is_accepted_both_formats(tmp_path: Path, fmt: str) -> Non
         ("missing-video", "video_files"),
         ("video-mismatch", "video_streams"),
         ("video-fps", "video_streams"),
+        ("video-start-offset", "video_streams"),
         ("video-blackout", "video_black"),
         ("zero-variance", "zero_variance"),
         ("dropped-frames", "frame_continuity"),

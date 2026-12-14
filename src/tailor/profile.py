@@ -15,7 +15,13 @@ DEFAULTS: dict = {
     "episode_lengths": {"min": 2},
     "timestamps": {"spacing_tolerance": 0.1},
     "stats_recompute": {"mean_tolerance": 0.05},
-    "video_streams": {"frame_tolerance": 1, "fps_rel_tol": 0.05, "duration_tol": 0.02},
+    "video_streams": {
+        "frame_tolerance": 1,
+        "fps_rel_tol": 0.05,
+        "duration_tol": 0.02,
+        # how far the first frame may sit after the declared episode start
+        "start_time_tol": 0.05,
+    },
     "video_black": {"head_frames": 24, "tail_frames": 24, "dark_share": 0.9},
     # full-decode scan: OFF by default (minutes per GB). Opt in with
     # `video_content: {enabled: true}` in your profile.

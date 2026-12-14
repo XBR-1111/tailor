@@ -45,6 +45,10 @@ BLUR_EVERY = 5
 # LeRobot adds these columns automatically. Their integrity has dedicated checks.
 FRAME_METADATA_COLUMNS = {"timestamp", "frame_index", "episode_index", "index", "task_index"}
 
+# Transcoders leave their input next to the shard they rewrote, e.g.
+# file-000.pts_orig.mp4. It trains nothing, but it is not a pointer error.
+_BACKUP_NAME = re.compile(r"file-(\d+)\..+\.mp4")
+
 
 def _ok(name: str, message: str = "", **details: Any) -> CheckResult:
     return CheckResult(name, Status.PASS, message, details)
@@ -764,6 +768,7 @@ def _check_video_files(
     if v3:
         # Gaps can be deleted episodes. Overlapping ownership is always invalid.
         orphans: dict[str, list[str]] = {}
+        backups: list[str] = []
         for key in keys:
             vdir = snap.root / "videos" / key
             for chunk in sorted(scanned.entries(vdir)):
@@ -775,6 +780,18 @@ def _check_video_files(
                     shard = (vdir / chunk / name).relative_to(snap.root)
                     try:
                         c = int(chunk.removeprefix("chunk-"))
+                    except ValueError:
+                        problems.append(f"{key}: {shard} (unparsable name)")
+                        continue
+                    if match := _BACKUP_NAME.fullmatch(name):
+                        # Only a backup of a shard the metadata references is
+                        # harmless; otherwise the name explains nothing.
+                        if (c, int(match[1])) in referenced[key]:
+                            backups.append(str(shard))
+                        else:
+                            problems.append(f"{key}: {shard} (unparsable name)")
+                        continue
+                    try:
                         f = int(name.removeprefix("file-").removesuffix(".mp4"))
                     except ValueError:
                         problems.append(f"{key}: {shard} (unparsable name)")
@@ -803,12 +820,21 @@ def _check_video_files(
                 problems=(problems + overlaps)[:20],
                 **({"orphans": orphans} if orphans else {}),
                 gaps=gaps[:20],
+                backups=backups[:20],
             )
+        warnings = []
         if gaps:
+            warnings.append(
+                f"{len(gaps)} unreferenced span(s) inside shared shards (deleted episodes?)"
+            )
+        if backups:
+            warnings.append(f"{len(backups)} unreferenced backup(s) of referenced shards")
+        if warnings:
             return _warn(
                 "video_files",
-                f"{len(gaps)} unreferenced span(s) inside shared shards (deleted episodes?)",
+                "; ".join(warnings),
                 gaps=gaps[:20],
+                backups=backups[:20],
             )
     return _ok("video_files", f"{len(keys)} stream(s)")
 
@@ -1092,6 +1118,8 @@ def check_video_black(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRe
         return _fail(
             "video_black", f"{len(problems)} black-edge problem(s)", problems=problems[:10]
         )
+    if not tail:
+        return _ok("video_black", f"{len(keys)} stream(s), openings not black (tail_frames=0)")
     return _ok("video_black", f"{len(keys)} stream(s), edges not black")
 
 

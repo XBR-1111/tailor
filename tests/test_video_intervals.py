@@ -315,3 +315,26 @@ def test_declared_start_matching_the_stream_passes(start_offset_dataset: Path) -
 def test_start_time_tolerance_is_configurable(start_offset_dataset: Path) -> None:
     snap = load_snapshot(start_offset_dataset)
     assert check_video_streams(snap, {"start_time_tol": 1.0}).status == Status.PASS
+
+
+def test_backup_of_referenced_shard_warns_instead_of_failing(tmp_path: Path) -> None:
+    """A transcoder's `file-000.pts_orig.mp4` sits next to the shard it rewrote
+    and trains nothing; it must not reject the dataset."""
+    dataset = _make_video_dataset(tmp_path, "--corrupt", "backup-shard")
+    snap = load_snapshot(dataset)
+
+    result = check_video_files(snap)
+
+    assert result.status == Status.WARN
+    assert result.details["backups"] == [f"videos/{VIDEO_KEY}/chunk-000/file-000.pts_orig.mp4"]
+    assert "unreferenced backup" in result.message
+    assert "unparsable" not in result.message
+    # only referenced shards are probed, so streams stay clean
+    assert check_video_streams(snap).status == Status.PASS
+
+    # the name alone is no licence: without the original it is a pointer error
+    directory = dataset / "videos" / VIDEO_KEY / "chunk-000"
+    (directory / "file-000.pts_orig.mp4").rename(directory / "file-009.pts_orig.mp4")
+    result = check_video_files(load_snapshot(dataset))
+    assert result.status == Status.FAIL
+    assert any("unparsable name" in problem for problem in result.details["problems"])

@@ -89,7 +89,7 @@ Only the checks below have tunable parameters. The other checks accept
 | `video_streams` | `duration_tol` | `0.02` | header duration vs decodable content, relative tolerance | truncated-recording detection; raise if your muxer writes pessimistic durations |
 | `video_streams` | `start_time_tol` | `0.05` | seconds the first frame may be presented after the earliest episode `from_timestamp` (0 in v2) | about 1–2 frames at 30 fps; an mp4 edit list offset of a few frames already breaks timestamp-based readers, so tighten rather than loosen |
 | `video_black` | `head_frames` | `24` | frames inspected at each file head | scale with fps (24 at 30 fps ≈ 0.8 s) |
-| `video_black` | `tail_frames` | `24` | frames inspected at each file tail | same as above |
+| `video_black` | `tail_frames` | `24` | frames inspected at each file tail | `0` skips the closing check: the tail seek lands on the previous keyframe and reads from there, which on cold network storage can dominate the run |
 | `video_black` | `dark_share` | `0.9` | share of dark frames that makes an edge "black" | raise to 0.95 if your scenes are dim |
 | `video_content` | `enabled` | `false` | **the deep scan is off by default** (full decode, minutes per GB) | turn on for delivery gates and investigation, not per-commit CI |
 | `video_content` | `frozen_min_s` | `1.0` | shortest repeated-frame run that counts as frozen | lower (0.5) for fast cameras that would never stall that long |

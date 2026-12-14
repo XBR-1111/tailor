@@ -128,6 +128,9 @@ only where a metadata signal can't answer the question.
 **`video_files`** — every declared video stream exists on disk. v2: one file
 per episode; v3: shard pointers (`videos/<key>/chunk_index` + `file_index`),
 plus the reverse direction: orphan video shards nobody references FAIL.
+Transcoder backups that name a referenced shard (`file-000.pts_orig.mp4`) only
+WARN: they train nothing, but they are not a pointer error. Reproduce:
+`--corrupt backup-shard`.
 Episode timestamp spans must be finite, non-negative, ordered, and disjoint
 within each shard. Gaps inside a shared shard only WARN — deleting
 episodes legally leaves unreferenced spans. Reproduce: `--corrupt orphan-shard`.
@@ -159,7 +162,10 @@ they're unit-tested against synthesized stream objects.
 **`video_black`** — decodes the first/last `head_frames`/`tail_frames` of each
 file: a black opening (lens cap on, camera started late) or black closing
 (recorder stopped early) fails when ≥`dark_share` of the window is dark.
-Reproduce: `--corrupt video-blackout`.
+Reproduce: `--corrupt video-blackout`. `tail_frames: 0` keeps the opening
+check only: the closing seek lands on the previous keyframe and reads from
+there, which on cold network storage can take longer than the whole rest of
+the run.
 
 **`video_content`** — the deep scan, **OFF by default** (full decode, minutes
 per GB — enable with `video_content: {enabled: true}`). Content findings:

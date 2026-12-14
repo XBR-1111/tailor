@@ -47,8 +47,10 @@ DEFAULTS: dict = {
 
 # severities a profile may remap; PASS is never remappable
 _REMAPPABLE = {Status.WARN, Status.FAIL}
-_POSITIVE_COUNTS = {"chunk_size", "frozen_frames", "clip_run", "head_frames", "tail_frames"}
-_NONNEGATIVE_COUNTS = {"min", "frame_tolerance"}
+# tail_frames may be 0: the closing seek lands on the previous keyframe and can
+# read for minutes on cold network storage, so slow storage keeps the head only.
+_POSITIVE_COUNTS = {"chunk_size", "frozen_frames", "clip_run", "head_frames"}
+_NONNEGATIVE_COUNTS = {"min", "frame_tolerance", "tail_frames"}
 
 
 class ProfileError(Exception):

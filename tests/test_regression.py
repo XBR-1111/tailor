@@ -110,6 +110,7 @@ def test_invalid_or_duplicate_episode_metadata(tmp_path, row):
         ("training_readiness", "chunk_size", 0),
         ("video_content", "frozen_ignore", ["wrong"]),
         ("video_black", "dark_share", 1.1),
+        ("video_black", "head_frames", 0),
         ("video_streams", "duration_tol", -1),
         ("codebase_version", "allowed", [3]),
     ],

@@ -94,6 +94,25 @@ def test_frozen_threshold_override(tmp_path: Path) -> None:
     assert default_results["action_quality"].status == Status.WARN
 
 
+def test_tail_frames_zero_keeps_opening_check(tmp_path: Path) -> None:
+    """On cold network storage the closing seek can dominate the run: 0 must
+    skip it while a black opening still fails."""
+    cfg = load_profile(_profile_file(tmp_path, "checks:\n  video_black:\n    tail_frames: 0\n"))
+    clean = {r.name: r for r in run_all(load_snapshot(make_fixture(tmp_path / "clean")), cfg)}
+    assert clean["video_black"].status == Status.PASS
+    assert "tail_frames=0" in clean["video_black"].message
+    black = make_fixture(tmp_path / "black", "video-blackout")
+    assert {r.name: r for r in run_all(load_snapshot(black), cfg)}[
+        "video_black"
+    ].status == Status.FAIL
+
+
+def test_negative_tail_frames_rejected(tmp_path: Path) -> None:
+    prof = _profile_file(tmp_path, "checks:\n  video_black:\n    tail_frames: -1\n")
+    with pytest.raises(ProfileError, match="tail_frames must be an integer >= 0"):
+        load_profile(prof)
+
+
 def test_enabled_false_disables_check(tmp_path) -> None:
     """A disabled check is not executed: a corruption it would catch turns to SKIP."""
     from tailor.expectations import run_all

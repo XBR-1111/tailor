@@ -60,6 +60,8 @@ CORRUPTIONS = (
     "video-detached",  # v3: final episode occupies a separate unreferenced file
     "video-desync",  # v3 only: second camera's to_timestamp drifts 0.3s in ep 1
     "orphan-shard",  # v3 only: unreferenced file-001 copies (data + video) on disk
+    "backup-shard",  # v3 only, NOT corruption: a transcoder's file-000.pts_orig.mp4
+    # sits next to the referenced file-000.mp4; it must warn, not reject
     "video-start-offset",  # first frame PTS 0.6s into the file (mp4 edit list):
     # readers address frames by timestamp, so every frame lags the metadata by 0.6s
     "video-freeze-suffix",  # tail stall: recorder holds ~1.1s after success
@@ -385,6 +387,8 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
         )
         if corrupt == "missing-video":
             (vdir / "file-000.mp4").unlink()
+        if corrupt == "backup-shard":
+            shutil.copy(vdir / "file-000.mp4", vdir / "file-000.pts_orig.mp4")
         if corrupt == "video-desync":
             # wrist camera video is well-formed; only its METADATA timestamps
             # drift, so video_streams stays green and video_sync alone catches it

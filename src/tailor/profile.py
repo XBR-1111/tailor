@@ -15,7 +15,16 @@ DEFAULTS: dict = {
     "episode_lengths": {"min": 2},
     "timestamps": {"spacing_tolerance": 0.1},
     "stats_recompute": {"mean_tolerance": 0.05},
-    "video_streams": {"frame_tolerance": 1, "fps_rel_tol": 0.05, "duration_tol": 0.02},
+    # a sibling <column>_mask marking the non-finite frames invalid (1 = valid)
+    # turns a placeholder column into a WARN instead of a FAIL; null disables
+    "nan_inf": {"mask_suffix": "_mask"},
+    "video_streams": {
+        "frame_tolerance": 1,
+        "fps_rel_tol": 0.05,
+        "duration_tol": 0.02,
+        # how far the first frame may sit after the declared episode start
+        "start_time_tol": 0.05,
+    },
     "video_black": {"head_frames": 24, "tail_frames": 24, "dark_share": 0.9},
     # full-decode scan: OFF by default (minutes per GB). Opt in with
     # `video_content: {enabled: true}` in your profile.
@@ -37,12 +46,17 @@ DEFAULTS: dict = {
     "zero_variance": {"eps": 1e-6},
     "training_readiness": {"chunk_size": None},
     "action_quality": {"frozen_frames": 10, "clip_run": 5, "jump_sigma": 8, "jump_ratio": 0.01},
+    # derived artifacts a training stack writes into the dataset (layout.yaml);
+    # stray files inside data/ are not covered and still WARN
+    "portability": {"allowed_extra": []},
 }
 
 # severities a profile may remap; PASS is never remappable
 _REMAPPABLE = {Status.WARN, Status.FAIL}
-_POSITIVE_COUNTS = {"chunk_size", "frozen_frames", "clip_run", "head_frames", "tail_frames"}
-_NONNEGATIVE_COUNTS = {"min", "frame_tolerance"}
+# tail_frames may be 0: the closing seek lands on the previous keyframe and can
+# read for minutes on cold network storage, so slow storage keeps the head only.
+_POSITIVE_COUNTS = {"chunk_size", "frozen_frames", "clip_run", "head_frames"}
+_NONNEGATIVE_COUNTS = {"min", "frame_tolerance", "tail_frames"}
 
 
 class ProfileError(Exception):
@@ -77,6 +91,14 @@ def _validate_value(name: str, key: str, value: object) -> None:
         if isinstance(value, list) and all(v in ("prefix", "mid", "suffix") for v in value):
             return
         expected = "a list of prefix, mid or suffix"
+    elif key == "allowed_extra":
+        if isinstance(value, list) and all(isinstance(v, str) and v for v in value):
+            return
+        expected = "a list of file or directory names"
+    elif key == "mask_suffix":
+        if value is None or (isinstance(value, str) and value):
+            return
+        expected = "a nonempty string or null"
     elif key in _POSITIVE_COUNTS or key in _NONNEGATIVE_COUNTS:
         if key == "chunk_size" and value is None:
             return

@@ -247,13 +247,13 @@ tailor check /data/dataset --profile my_requirements.yaml
 | episode_lengths | 长度为零/负数；过短的 episode（会破坏 chunk 采样） |
 | task_indices | task 引用越界；声明的任务数与实际不符 |
 | state_action_dims | 已声明的 state 或 action 缺列，或维度与声明不符 |
-| nan_inf | 数值特征列出现 NaN 或无穷大 |
+| nan_inf | 数值特征列出现 NaN 或无穷大（配套 `<列>_mask` 标明这些帧无效时降为 WARN） |
 | timestamps | 时戳非单调；帧间隔偏离 1/fps 超过 10% |
 | stats_recompute | 声明的 stats.json mean/std 与重算值漂移超标 |
 | action_quality | frozen（连续相同 action）；某一 action 维持续钉在声明范围边界；超过 k·σ 的突变跳变 |
-| video_files | 声明的视频流在磁盘上缺失（v2 按每集文件、v3 按分片指针查） |
-| video_streams | 视频不可解码；帧数与 episode 长度不符；分辨率与声明 shape 不符；容器 fps 与声明 fps 不符；头声明时长与可解码内容不符（录制中断）；旋转元数据；隔行扫描流 |
-| video_black | 开头/结尾黑屏——镜头盖没摘、相机没启动（每个文件只解码首尾少量帧） |
+| video_files | 声明的视频流在磁盘上缺失（v2 按每集文件、v3 按分片指针查）；v3 孤儿分片 FAIL，被引用分片的转码备份（`file-000.pts_orig.mp4`）只 WARN |
+| video_streams | 视频不可解码；帧数与 episode 长度不符；分辨率与声明 shape 不符；容器 fps 与声明 fps 不符；头声明时长与可解码内容不符（录制中断）；首帧晚于 episode 声明起点（mp4 edit list 偏移）；旋转元数据；隔行扫描流 |
+| video_black | 开头/结尾黑屏——镜头盖没摘、相机没启动（每个文件只解码首尾少量帧；`tail_frames: 0` 跳过慢速的尾帧 seek） |
 | video_content | **深度扫描，默认关闭**：全解码每个视频，抓冻结帧（双门限：近似重复段 + ≥25% 位级相同）、中段黑屏、镜头遮挡、过曝、持续模糊（相对数据集 baseline 的 Laplacian，排除运动帧）。profile 里写 `video_content: {enabled: true}` 开启。加上 `flicker_enabled: true`，检查整帧周期性明暗变化 |
 | video_sync | 比较 v3 各相机同一条轨迹的片段时长，允许各分片有不同的时间原点 |
 | zero_variance | 永不变化的维度（std < eps）：归一化会除零 |
@@ -261,7 +261,7 @@ tailor check /data/dataset --profile my_requirements.yaml
 | index_column | 核对全局帧编号及 v3 每条轨迹的起止行号 |
 | frame_continuity | 丢帧（行数 vs 声明长度、frame_index 有洞） |
 | training_readiness | 配置后，帧数小于或等于 `chunk_size` 的 episode 验收失败 |
-| portability | symlink（传输即断）、data/ 里的杂散文件、意外的顶层条目 |
+| portability | symlink（传输即断）、data/ 里的杂散文件、意外的顶层条目（`allowed_extra` 可放行 `layout.yaml` 这类派生文件） |
 | duplicate_episodes | 转为 float64 后跨 episode 完全相同的 state/action 轨迹 |
 | splits | 声明的各 split episode 区间重叠（train/eval 泄漏） |
 

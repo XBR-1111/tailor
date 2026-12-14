@@ -74,6 +74,7 @@ Only the checks below have tunable parameters. The other checks accept
 | check | key | default | meaning | when to change |
 | --- | --- | --- | --- | --- |
 | `stats_recompute` | `mean_tolerance` | `0.05` | max relative drift between declared stats.json mean/std and recomputed values | datasets with heavy-tailed dims may need 0.1 |
+| `nan_inf` | `mask_suffix` | `"_mask"` | suffix of the per-frame validity mask column consulted before failing a numeric column (1 = valid; every non-finite frame must be masked out) | `null` when your masks use another naming or polarity; masks must hold 0/1 only |
 | `zero_variance` | `eps` | `1e-6` | std below this counts as "never moves" | raise (1e-4) if normalization is float32-sensitive |
 | `action_quality` | `frozen_frames` | `10` | consecutive identical actions that count as a stale run | lower for high-rate control (5 at 100 Hz) |
 | `action_quality` | `clip_run` | `5` | consecutive frames pegged at the declared range edge | raise if your task legitimately saturates (gripper fully closed) |
@@ -87,8 +88,9 @@ Only the checks below have tunable parameters. The other checks accept
 | `video_streams` | `frame_tolerance` | `1` | allowed frame-count difference vs episode length | leave at 1 unless your encoder drops boundary frames |
 | `video_streams` | `fps_rel_tol` | `0.05` | container fps vs declared fps, relative tolerance | fixed for well-formed files; loosen only for exotic containers |
 | `video_streams` | `duration_tol` | `0.02` | header duration vs decodable content, relative tolerance | truncated-recording detection; raise if your muxer writes pessimistic durations |
+| `video_streams` | `start_time_tol` | `0.05` | seconds the first frame may be presented after the earliest episode `from_timestamp` (0 in v2) | about 1–2 frames at 30 fps; an mp4 edit list offset of a few frames already breaks timestamp-based readers, so tighten rather than loosen |
 | `video_black` | `head_frames` | `24` | frames inspected at each file head | scale with fps (24 at 30 fps ≈ 0.8 s) |
-| `video_black` | `tail_frames` | `24` | frames inspected at each file tail | same as above |
+| `video_black` | `tail_frames` | `24` | frames inspected at each file tail | `0` skips the closing check: the tail seek lands on the previous keyframe and reads from there, which on cold network storage can dominate the run |
 | `video_black` | `dark_share` | `0.9` | share of dark frames that makes an edge "black" | raise to 0.95 if your scenes are dim |
 | `video_content` | `enabled` | `false` | **the deep scan is off by default** (full decode, minutes per GB) | turn on for delivery gates and investigation, not per-commit CI |
 | `video_content` | `frozen_min_s` | `1.0` | shortest repeated-frame run that counts as frozen | lower (0.5) for fast cameras that would never stall that long |
@@ -103,6 +105,12 @@ Only the checks below have tunable parameters. The other checks accept
 | `video_content` | `flicker_min_rms` | `4.0` | minimum RMS brightness variation in 8-bit grayscale levels (0–255) | raise to flag only more visible changes |
 | `video_content` | `flicker_window_s` | `2.0` | target length of overlapping analysis windows, in seconds | shorten to localize bursts or lengthen for slower cycles |
 | `video_sync` | `tolerance` | `0.05` | maximum camera duration spread (seconds) per episode | calibrate against expected frame durations |
+
+### Portability
+
+| check | key | default | meaning | when to change |
+| --- | --- | --- | --- | --- |
+| `portability` | `allowed_extra` | `[]` | top-level files and directories accepted without a WARN | list the derived artifacts your training stack keeps inside the dataset, e.g. `[layout.yaml]`; stray files inside `data/` are never covered and still WARN |
 
 ### Training
 

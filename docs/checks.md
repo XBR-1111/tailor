@@ -68,8 +68,13 @@ or `--corrupt reordered-episodes`.
 match the declared feature shapes. Each declared column is checked independently.
 
 **`nan_inf`** — no NaN or infinity in numeric feature columns, including custom
-columns declared in `info.json`. Reproduce: `--corrupt nan`
-(NaN at frame 5, dim 2 of episode 1).
+columns declared in `info.json`. A column with a sibling mask
+(`<column>_mask`, 1 = valid) whose non-finite values all fall on frames the
+mask marks invalid only WARNs: a declared placeholder, not corruption. A NaN
+on a frame the mask calls valid still FAILs, and `mask_suffix: null` turns the
+convention off. Reproduce: `--corrupt nan` (NaN at frame 5, dim 2 of episode
+1); the placeholder: `--corrupt masked-placeholder` (not a corruption — the
+WARN is the expected outcome).
 
 **`timestamps`** — monotonically increasing; frame spacing within
 `spacing_tolerance` of 1/fps. Reproduce: `--corrupt dup-timestamp`
@@ -128,23 +133,31 @@ only where a metadata signal can't answer the question.
 **`video_files`** — every declared video stream exists on disk. v2: one file
 per episode; v3: shard pointers (`videos/<key>/chunk_index` + `file_index`),
 plus the reverse direction: orphan video shards nobody references FAIL.
+Transcoder backups that name a referenced shard (`file-000.pts_orig.mp4`) only
+WARN: they train nothing, but they are not a pointer error. Reproduce:
+`--corrupt backup-shard`.
 Episode timestamp spans must be finite, non-negative, ordered, and disjoint
 within each shard. Gaps inside a shared shard only WARN — deleting
 episodes legally leaves unreferenced spans. Reproduce: `--corrupt orphan-shard`.
 Reproduce: `--corrupt missing-video`.
 
-**`video_streams`** — five container-level sub-checks, one row each finding:
+**`video_streams`** — six container-level sub-checks, one row each finding:
 
 | sub-check | catches | reproduce |
 | --- | --- | --- |
 | decodability | file opens, stream present | truncate the file by hand |
 | frame count | frame count matches the episode length in v2; v3 requires at least as many frames as the referenced episodes need (within `frame_tolerance`) because a shard may retain deleted footage | `--corrupt video-mismatch` (short by 5) |
+| start time | the first frame is presented no later than `start_time_tol` after the earliest episode `from_timestamp` (after 0 in v2) — an mp4 edit list that presents frame 0 at 0.6 s shifts every frame against the action and state columns, and the official LeRobot reader raises on its 1e-4 s tolerance | `--corrupt video-start-offset` (0.6 s) |
 | resolution | stream size vs declared feature shape | re-encode at another resolution |
 | container fps | stream rate vs declared fps (± `fps_rel_tol`) | `--corrupt video-fps` (5 vs declared 10) |
 | duration | header duration vs decodable content (± `duration_tol`) — truncated recordings | truncate by hand |
 
 For v3, the episode span must start before the end of the referenced stream.
 Its end can exceed the stream duration by at most `frame_tolerance` frames.
+A stream that starts *earlier* than the declared window passes: deleted leading
+episodes leave the same signature, and only the metadata knows which it is.
+Findings name every episode the file serves, so `filter --from-check` can
+remove them; re-muxing the container is the repair that keeps the footage.
 
 Rotation metadata and interlaced streams are also flagged: rotated drones or
 sideways-mounted cameras produce datasets that train but never converge on.
@@ -154,7 +167,10 @@ they're unit-tested against synthesized stream objects.
 **`video_black`** — decodes the first/last `head_frames`/`tail_frames` of each
 file: a black opening (lens cap on, camera started late) or black closing
 (recorder stopped early) fails when ≥`dark_share` of the window is dark.
-Reproduce: `--corrupt video-blackout`.
+Reproduce: `--corrupt video-blackout`. `tail_frames: 0` keeps the opening
+check only: the closing seek lands on the previous keyframe and reads from
+there, which on cold network storage can take longer than the whole rest of
+the run.
 
 **`video_content`** — the deep scan, **OFF by default** (full decode, minutes
 per GB — enable with `video_content: {enabled: true}`). Content findings:
@@ -218,7 +234,10 @@ for the output procedure.
 **`portability`** — the dataset survives a file transfer: no symlinks in
 `data/` or `videos/` (they dangle after upload), no stray files where the
 format expects data, no unexpected top-level entries. Reproduce: `--corrupt
-portability-junk` (debug.log in data/, notes.txt at root).
+portability-junk` (debug.log in data/, notes.txt at root). Derived files
+your training stack keeps inside the dataset (`layout.yaml`) go in
+`allowed_extra` so they stop warning on every run; stray files inside
+`data/` are never covered.
 
 ## What tailor deliberately does not check
 

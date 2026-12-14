@@ -22,8 +22,21 @@ All notable changes to this project are documented here. The format follows
 - Staged v3 recipe repairs and H.264 re-encoding with frame timestamp verification.
 - Local `check --metadata-only` preflight and JSON scope with episode counts.
 - Repeatable local benchmarks with `scripts/bench.py --dataset PATH`.
+- `video_streams` checks that the container presents its first frame no later
+  than the earliest episode `from_timestamp` (0 in v2), within `start_time_tol`:
+  an mp4 edit list offset shifts every frame against the action and state data.
+- `portability` accepts `allowed_extra`: derived top-level files or directories
+  a training stack keeps inside the dataset (`layout.yaml`) no longer WARN on
+  every run.
 
 ### Changed
+- `nan_inf` WARNs instead of FAILing when every non-finite frame of a column is
+  marked invalid by its `<column>_mask` (1 = valid) — a declared placeholder,
+  not corruption. A NaN on a frame the mask calls valid still FAILs;
+  `mask_suffix` renames or disables the convention.
+- `video_black` accepts `tail_frames: 0` to keep the opening check only. On
+  cold network storage the closing seek reads from the previous keyframe and
+  can take longer than the rest of the run.
 - `inspect` seeks across sparse sample gaps and reads small Parquet groups
   directly. `alignment` locates event windows on sorted timestamps.
 - `batch` reuses workers and retains individual deadlines for timed checks.
@@ -39,6 +52,9 @@ All notable changes to this project are documented here. The format follows
   deadline for the whole check, including input loading, and exits 124 on timeout.
 
 ### Fixed
+- `video_files` reports transcoder backups of referenced shards
+  (`file-000.pts_orig.mp4`) as WARN instead of rejecting the dataset; a backup
+  whose original is itself unreferenced still FAILs.
 - `video_sync` compares coverage durations across camera files whose time origins
   may differ. Use matched events to measure physical synchronization.
 - Video file checks enumerate directories in batches and reuse lookups for

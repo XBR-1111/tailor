@@ -52,6 +52,34 @@ def test_nan_is_caught(tmp_path: Path) -> None:
     assert statuses(make_fixture(tmp_path, "nan"))["nan_inf"] == Status.FAIL
 
 
+@pytest.mark.parametrize("fmt", ["v2.1", "v3.0"])
+def test_masked_placeholder_downgrades_nan_to_warn(tmp_path: Path, fmt: str) -> None:
+    """A sensor declared unavailable (mask all False) is a placeholder, not corruption."""
+    from tailor.expectations import check_nan_inf
+
+    snap = load_snapshot(make_fixture(tmp_path, "masked-placeholder", fmt=fmt))
+    result = check_nan_inf(snap)
+    assert result.status == Status.WARN
+    assert "mask declares invalid" in result.message
+    assert list(result.details["masked"][0][:3]) == [
+        0,
+        "observation.placeholder",
+        "observation.placeholder_mask",
+    ]
+    # a placeholder never drives --drop-warn
+    assert "episodes" not in result.details
+
+    # without the naming convention the same column is an unexplained NaN column
+    assert check_nan_inf(snap, {"mask_suffix": None}).status == Status.FAIL
+
+    # NaN on a frame the mask calls valid is corruption whatever the mask says
+    for df in snap.frames.values():
+        df["observation.placeholder_mask"] = True
+    result = check_nan_inf(snap)
+    assert result.status == Status.FAIL
+    assert list(result.details["bad"][0][:2]) == [0, "observation.placeholder"]
+
+
 def test_missing_file_is_caught(tmp_path: Path) -> None:
     st = statuses(make_fixture(tmp_path, "missing-file"))
     assert st["episode_files"] == Status.FAIL
@@ -179,6 +207,7 @@ def test_clean_fixture_is_accepted_both_formats(tmp_path: Path, fmt: str) -> Non
         ("missing-video", "video_files"),
         ("video-mismatch", "video_streams"),
         ("video-fps", "video_streams"),
+        ("video-start-offset", "video_streams"),
         ("video-blackout", "video_black"),
         ("zero-variance", "zero_variance"),
         ("dropped-frames", "frame_continuity"),

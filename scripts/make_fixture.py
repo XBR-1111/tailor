@@ -30,6 +30,8 @@ def set_scale(episodes: int, frames: int) -> None:
 CORRUPTIONS = (
     "nan",  # NaN in observation.state of episode 1
     "extra-feature-nan-inf",  # non-finite values in two custom features of episode 1
+    "masked-placeholder",  # NOT corruption: a sensor declared unavailable
+    # (observation.placeholder all NaN, observation.placeholder_mask all False)
     "state-dims",  # observation.state is declared one dimension wider than the data
     "missing-file",  # delete episode 1's parquet (v2) / the data shard (v3)
     "unreadable-parquet",  # leave a present but truncated parquet file
@@ -60,6 +62,10 @@ CORRUPTIONS = (
     "video-detached",  # v3: final episode occupies a separate unreferenced file
     "video-desync",  # v3 only: second camera's to_timestamp drifts 0.3s in ep 1
     "orphan-shard",  # v3 only: unreferenced file-001 copies (data + video) on disk
+    "backup-shard",  # v3 only, NOT corruption: a transcoder's file-000.pts_orig.mp4
+    # sits next to the referenced file-000.mp4; it must warn, not reject
+    "video-start-offset",  # first frame PTS 0.6s into the file (mp4 edit list):
+    # readers address frames by timestamp, so every frame lags the metadata by 0.6s
     "video-freeze-suffix",  # tail stall: recorder holds ~1.1s after success
 )
 
@@ -102,6 +108,11 @@ def _trajectory(rng: np.random.Generator, ep: int, corrupt: str | None) -> pd.Da
             pose[-1, 1, 1] = np.inf
         frames["eef.grip_force"] = grip_force
         frames["eef.pose"] = [row.tolist() for row in pose]
+    if corrupt == "masked-placeholder":
+        # a tracking sensor that was never active: NaN placeholders, and a
+        # per-frame mask that declares every frame invalid (1 = valid)
+        frames["observation.placeholder"] = list(np.full((length, 2), np.nan))
+        frames["observation.placeholder_mask"] = np.zeros(length, dtype=bool)
     return frames
 
 
@@ -274,6 +285,7 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
         freeze_range: tuple[int, int] | None = None,
         blur: bool = False,
         flicker_range: range = range(0),
+        pts_offset_s: float = 0.0,
     ) -> None:
         container = av.open(str(path), mode="w")
         stream = container.add_stream("libx264", rate=rate)
@@ -281,6 +293,7 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
         stream.pix_fmt = "yuv420p"
         rng = np.random.default_rng(1234)
         frozen_arr = None
+        pts_offset = round(pts_offset_s * rate)
         for i in range(nframes):
             if freeze_range and freeze_range[0] <= i < freeze_range[1] and frozen_arr is not None:
                 arr = frozen_arr  # camera stall: the same picture re-encoded
@@ -302,6 +315,10 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
                     arr = np.clip(arr.astype(np.int16) + delta, 0, 255).astype(np.uint8)
                 frozen_arr = arr
             frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            if pts_offset:
+                # the muxer keeps a non-zero first PTS as an edit list, so the
+                # file presents its first frame pts_offset_s into the timeline
+                frame.pts = pts_offset + i
             for packet in stream.encode(frame):
                 container.mux(packet)
         for packet in stream.encode():  # flush
@@ -319,6 +336,7 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
             # file is the head window, so the entire episode must be black
             black = EP_LENGTH if (corrupt == "video-blackout" and ep == 0) else 0
             rate = FPS // 2 if (corrupt == "video-fps" and ep == 0) else FPS
+            pts_offset = 0.6 if (corrupt == "video-start-offset" and ep == 1) else 0.0
             if corrupt == "video-freeze" and ep == 1:
                 # mid-episode span, relative so any --frames keeps it mid
                 freeze = (EP_LENGTH // 3, EP_LENGTH // 3 + 12)
@@ -336,6 +354,7 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
                 flicker_range=range(EP_LENGTH)
                 if corrupt == "video-flicker" and ep == 1
                 else range(0),
+                pts_offset_s=pts_offset,
             )
         if corrupt == "missing-video":
             (vdir / "episode_000001.mp4").unlink()
@@ -371,9 +390,12 @@ def _write_videos(out: Path, fmt: str, corrupt: str | None) -> None:
             flicker_range=range(EP_LENGTH, 2 * EP_LENGTH)
             if corrupt == "video-flicker"
             else range(0),
+            pts_offset_s=0.6 if corrupt == "video-start-offset" else 0.0,
         )
         if corrupt == "missing-video":
             (vdir / "file-000.mp4").unlink()
+        if corrupt == "backup-shard":
+            shutil.copy(vdir / "file-000.mp4", vdir / "file-000.pts_orig.mp4")
         if corrupt == "video-desync":
             # wrist camera video is well-formed; only its METADATA timestamps
             # drift, so video_streams stays green and video_sync alone catches it
@@ -443,6 +465,14 @@ def _write_info(meta: Path, fmt: str, corrupt: str | None, total_frames: int) ->
                             "eef.pose": {"dtype": "float32", "shape": [2, 2]},
                         }
                         if corrupt == "extra-feature-nan-inf"
+                        else {}
+                    ),
+                    **(
+                        {
+                            "observation.placeholder": {"dtype": "float32", "shape": [2]},
+                            "observation.placeholder_mask": {"dtype": "bool", "shape": [1]},
+                        }
+                        if corrupt == "masked-placeholder"
                         else {}
                     ),
                     "observation.images.top": {

@@ -68,8 +68,13 @@ or `--corrupt reordered-episodes`.
 match the declared feature shapes. Each declared column is checked independently.
 
 **`nan_inf`** — no NaN or infinity in numeric feature columns, including custom
-columns declared in `info.json`. Reproduce: `--corrupt nan`
-(NaN at frame 5, dim 2 of episode 1).
+columns declared in `info.json`. A column with a sibling mask
+(`<column>_mask`, 1 = valid) whose non-finite values all fall on frames the
+mask marks invalid only WARNs: a declared placeholder, not corruption. A NaN
+on a frame the mask calls valid still FAILs, and `mask_suffix: null` turns the
+convention off. Reproduce: `--corrupt nan` (NaN at frame 5, dim 2 of episode
+1); the placeholder: `--corrupt masked-placeholder` (not a corruption — the
+WARN is the expected outcome).
 
 **`timestamps`** — monotonically increasing; frame spacing within
 `spacing_tolerance` of 1/fps. Reproduce: `--corrupt dup-timestamp`
@@ -229,7 +234,10 @@ for the output procedure.
 **`portability`** — the dataset survives a file transfer: no symlinks in
 `data/` or `videos/` (they dangle after upload), no stray files where the
 format expects data, no unexpected top-level entries. Reproduce: `--corrupt
-portability-junk` (debug.log in data/, notes.txt at root).
+portability-junk` (debug.log in data/, notes.txt at root). Derived files
+your training stack keeps inside the dataset (`layout.yaml`) go in
+`allowed_extra` so they stop warning on every run; stray files inside
+`data/` are never covered.
 
 ## What tailor deliberately does not check
 

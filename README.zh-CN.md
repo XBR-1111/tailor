@@ -247,7 +247,7 @@ tailor check /data/dataset --profile my_requirements.yaml
 | episode_lengths | 长度为零/负数；过短的 episode（会破坏 chunk 采样） |
 | task_indices | task 引用越界；声明的任务数与实际不符 |
 | state_action_dims | 已声明的 state 或 action 缺列，或维度与声明不符 |
-| nan_inf | 数值特征列出现 NaN 或无穷大 |
+| nan_inf | 数值特征列出现 NaN 或无穷大（配套 `<列>_mask` 标明这些帧无效时降为 WARN） |
 | timestamps | 时戳非单调；帧间隔偏离 1/fps 超过 10% |
 | stats_recompute | 声明的 stats.json mean/std 与重算值漂移超标 |
 | action_quality | frozen（连续相同 action）；某一 action 维持续钉在声明范围边界；超过 k·σ 的突变跳变 |
@@ -261,7 +261,7 @@ tailor check /data/dataset --profile my_requirements.yaml
 | index_column | 核对全局帧编号及 v3 每条轨迹的起止行号 |
 | frame_continuity | 丢帧（行数 vs 声明长度、frame_index 有洞） |
 | training_readiness | 配置后，帧数小于或等于 `chunk_size` 的 episode 验收失败 |
-| portability | symlink（传输即断）、data/ 里的杂散文件、意外的顶层条目 |
+| portability | symlink（传输即断）、data/ 里的杂散文件、意外的顶层条目（`allowed_extra` 可放行 `layout.yaml` 这类派生文件） |
 | duplicate_episodes | 转为 float64 后跨 episode 完全相同的 state/action 轨迹 |
 | splits | 声明的各 split episode 区间重叠（train/eval 泄漏） |
 

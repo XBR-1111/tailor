@@ -4,10 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from tailor.expectations import run_all
+from tailor.expectations import check_portability, run_all
 from tailor.loader import load_snapshot
-from tailor.model import Status
-from tailor.profile import ProfileError, default_profile, load_profile
+from tailor.model import DatasetSnapshot, Status
+from tailor.profile import ProfileError, default_profile, load_profile, parse_profile
 from test_expectations import make_fixture
 
 
@@ -105,6 +105,37 @@ def test_tail_frames_zero_keeps_opening_check(tmp_path: Path) -> None:
     assert {r.name: r for r in run_all(load_snapshot(black), cfg)}[
         "video_black"
     ].status == Status.FAIL
+
+
+def test_portability_allowlist_accepts_derived_files(tmp_path: Path) -> None:
+    """A training stack keeps layout.yaml inside the dataset; naming it in the
+    profile stops the WARN from repeating on every run."""
+    root = tmp_path / "ds"
+    (root / "meta").mkdir(parents=True)
+    (root / "data").mkdir()
+    (root / "layout.yaml").write_text("derived: true\n")
+    snap = DatasetSnapshot(root=root)
+    assert check_portability(snap).status == Status.WARN
+
+    prof = _profile_file(tmp_path, "checks:\n  portability:\n    allowed_extra: [layout.yaml]\n")
+    assert check_portability(snap, load_profile(prof)["portability"]).status == Status.PASS
+
+    # stray files inside data/ are not top-level entries and still WARN
+    (root / "data" / "debug.log").write_text("oops")
+    assert check_portability(snap, load_profile(prof)["portability"]).status == Status.WARN
+
+
+def test_portability_allowlist_must_name_entries(tmp_path: Path) -> None:
+    prof = _profile_file(tmp_path, "checks:\n  portability:\n    allowed_extra: layout.yaml\n")
+    with pytest.raises(ProfileError, match="allowed_extra must be a list"):
+        load_profile(prof)
+
+
+def test_mask_suffix_can_be_disabled(tmp_path: Path) -> None:
+    prof = _profile_file(tmp_path, "checks:\n  nan_inf:\n    mask_suffix: null\n")
+    assert load_profile(prof)["nan_inf"]["mask_suffix"] is None
+    with pytest.raises(ProfileError, match="mask_suffix must be a nonempty string or null"):
+        parse_profile({"checks": {"nan_inf": {"mask_suffix": ""}}})
 
 
 def test_negative_tail_frames_rejected(tmp_path: Path) -> None:

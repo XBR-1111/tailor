@@ -276,7 +276,7 @@ expected under `--max-episodes`), plus the SKIP-is-not-a-pass trap.
 | episode_lengths | zero/negative lengths; very short episodes that break chunked sampling |
 | task_indices | task references out of range; declared task count mismatch |
 | state_action_dims | missing columns or shape mismatches for declared state and action features |
-| nan_inf | non-finite values in numeric feature columns |
+| nan_inf | non-finite values in numeric feature columns (a `<column>_mask` marking those frames invalid downgrades the column to WARN) |
 | timestamps | non-monotonic timestamps; frame spacing deviating >10% from 1/fps |
 | stats_recompute | declared stats.json mean/std drifting from recomputed values |
 | action_quality | frozen (stuck) action runs; one action dim pegged at its declared range edge; sudden jumps beyond k·sigma |
@@ -290,7 +290,7 @@ expected under `--max-episodes`), plus the SKIP-is-not-a-pass trap.
 | index_column | global frame offsets and v3 episode windows |
 | frame_continuity | dropped frames (row count vs declared length, frame_index holes) |
 | training_readiness | episodes with at most `chunk_size` frames (configure to enable) |
-| portability | symlinks (break on transfer), stray files in data/, unexpected top-level entries |
+| portability | symlinks (break on transfer), stray files in data/, unexpected top-level entries (`allowed_extra` whitelists derived files such as `layout.yaml`) |
 | duplicate_episodes | identical float64 state/action trajectories across episodes |
 | splits | overlapping episode ranges across declared splits (train/eval leakage) |
 

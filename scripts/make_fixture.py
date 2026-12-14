@@ -30,6 +30,8 @@ def set_scale(episodes: int, frames: int) -> None:
 CORRUPTIONS = (
     "nan",  # NaN in observation.state of episode 1
     "extra-feature-nan-inf",  # non-finite values in two custom features of episode 1
+    "masked-placeholder",  # NOT corruption: a sensor declared unavailable
+    # (observation.placeholder all NaN, observation.placeholder_mask all False)
     "state-dims",  # observation.state is declared one dimension wider than the data
     "missing-file",  # delete episode 1's parquet (v2) / the data shard (v3)
     "unreadable-parquet",  # leave a present but truncated parquet file
@@ -106,6 +108,11 @@ def _trajectory(rng: np.random.Generator, ep: int, corrupt: str | None) -> pd.Da
             pose[-1, 1, 1] = np.inf
         frames["eef.grip_force"] = grip_force
         frames["eef.pose"] = [row.tolist() for row in pose]
+    if corrupt == "masked-placeholder":
+        # a tracking sensor that was never active: NaN placeholders, and a
+        # per-frame mask that declares every frame invalid (1 = valid)
+        frames["observation.placeholder"] = list(np.full((length, 2), np.nan))
+        frames["observation.placeholder_mask"] = np.zeros(length, dtype=bool)
     return frames
 
 
@@ -458,6 +465,14 @@ def _write_info(meta: Path, fmt: str, corrupt: str | None, total_frames: int) ->
                             "eef.pose": {"dtype": "float32", "shape": [2, 2]},
                         }
                         if corrupt == "extra-feature-nan-inf"
+                        else {}
+                    ),
+                    **(
+                        {
+                            "observation.placeholder": {"dtype": "float32", "shape": [2]},
+                            "observation.placeholder_mask": {"dtype": "bool", "shape": [1]},
+                        }
+                        if corrupt == "masked-placeholder"
                         else {}
                     ),
                     "observation.images.top": {

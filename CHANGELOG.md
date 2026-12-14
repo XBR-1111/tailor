@@ -25,8 +25,15 @@ All notable changes to this project are documented here. The format follows
 - `video_streams` checks that the container presents its first frame no later
   than the earliest episode `from_timestamp` (0 in v2), within `start_time_tol`:
   an mp4 edit list offset shifts every frame against the action and state data.
+- `portability` accepts `allowed_extra`: derived top-level files or directories
+  a training stack keeps inside the dataset (`layout.yaml`) no longer WARN on
+  every run.
 
 ### Changed
+- `nan_inf` WARNs instead of FAILing when every non-finite frame of a column is
+  marked invalid by its `<column>_mask` (1 = valid) — a declared placeholder,
+  not corruption. A NaN on a frame the mask calls valid still FAILs;
+  `mask_suffix` renames or disables the convention.
 - `video_black` accepts `tail_frames: 0` to keep the opening check only. On
   cold network storage the closing seek reads from the previous keyframe and
   can take longer than the rest of the run.

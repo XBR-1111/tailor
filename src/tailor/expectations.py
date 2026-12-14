@@ -19,7 +19,7 @@ from tailor.loader import (
     _v3_episode_shard,
     read_json_object,
 )
-from tailor.model import CheckResult, DatasetSnapshot, Status
+from tailor.model import CheckResult, DatasetSnapshot, Status, numeric_matrix
 from tailor.profile import DEFAULTS, remap
 
 if TYPE_CHECKING:
@@ -359,11 +359,13 @@ def _nonfinite_count(value: Any) -> int:
 def check_nan_inf(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
     if not snap.frames:
         return _skip("nan_inf", "no readable frames")
+    cfg = DEFAULTS["nan_inf"] | (cfg or {})
     features = (snap.info or {}).get("features", {})
     if not isinstance(features, dict):
         features = {}
     declared_numeric = _declared_numeric_features(features)
     bad = []
+    masked = []
     unreadable = []
     for idx, df in sorted(snap.frames.items()):
         for col in _numeric_feature_columns(df, features, declared_numeric):
@@ -373,7 +375,18 @@ def check_nan_inf(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult
             except (TypeError, ValueError, OverflowError):
                 unreadable.append((idx, col))
                 continue
-            if n_bad:
+            if not n_bad:
+                continue
+            mask_col = col + cfg["mask_suffix"] if cfg["mask_suffix"] else None
+            rows = cached if cached is not None else snap.col_array(idx, col)
+            if (
+                mask_col
+                and mask_col in df
+                and rows is not None
+                and _declared_invalid(df[mask_col], ~np.isfinite(rows).all(axis=1))
+            ):
+                masked.append((idx, col, mask_col, n_bad))
+            else:
                 bad.append((idx, col, n_bad))
     if bad or unreadable:
         return _fail(
@@ -383,9 +396,33 @@ def check_nan_inf(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult
             else "non-finite values found in numeric feature columns",
             bad=bad[:10],
             **({"unreadable": unreadable[:10]} if unreadable else {}),
+            **({"masked": masked[:10]} if masked else {}),
             episodes=sorted({idx for idx, _, _ in bad} | {idx for idx, _ in unreadable}),
         )
+    if masked:
+        return _warn(
+            "nan_inf",
+            f"non-finite values only on frames their mask declares invalid "
+            f"({len(masked)} placeholder column(s))",
+            masked=masked[:10],
+        )
     return _ok("nan_inf")
+
+
+def _declared_invalid(series: Any, bad_rows: np.ndarray) -> bool:
+    """True when a sibling mask column marks every non-finite frame invalid.
+
+    Convention: a mask value of 1 means the frame is valid. A mask with values
+    outside {0, 1}, the wrong length or more than one flag per frame grants
+    nothing, so an unexpected mask cannot hide a defect.
+    """
+    try:
+        mat = numeric_matrix(series)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if mat.ndim != 2 or mat.shape != (len(bad_rows), 1) or not np.isin(mat, [0.0, 1.0]).all():
+        return False
+    return not bool((bad_rows & mat[:, 0].astype(bool)).any())
 
 
 def check_timestamps(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckResult:
@@ -1730,6 +1767,9 @@ def check_portability(snap: DatasetSnapshot, cfg: dict | None = None) -> CheckRe
     allowed_dirs = {"meta", "data", "videos", ".cache"}
     allowed_files = {"README.md", ".gitattributes", ".gitignore"}
     allowed_files.update("LICENSE" + ext for ext in ("", ".md", ".txt"))
+    # Derived files a training stack keeps inside the dataset (layout.yaml)
+    # would otherwise WARN on every run and drown real findings.
+    allowed_files.update((DEFAULTS["portability"] | (cfg or {}))["allowed_extra"])
     for entry in snap.root.iterdir():
         if entry.is_dir() and entry.name not in allowed_dirs:
             warnings.append(f"unexpected top-level dir: {entry.name}")
